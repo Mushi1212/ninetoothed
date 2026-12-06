@@ -963,6 +963,300 @@ def _load_aot_exports(library_path, kernel_name):
     return library, function, enter, leave
 
 
+
+def _is_metax_triton_backend() -> bool:
+    try:
+        from triton.runtime.driver import driver
+
+        target = driver.active.get_current_target()
+        return getattr(target, "backend", None) == "maca"
+    except Exception:
+        return False
+
+
+def _compile_metax_aot_sources(
+    source: Path,
+    kernel_name: str,
+    signature_str: str,
+    grid_str: str,
+    num_warps: int,
+    num_stages: int,
+    out_path: Path,
+    linked_path: Path,
+) -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[str, ...]]:
+    import binascii
+    import hashlib
+    import importlib.util
+    import triton
+    from triton.backends.metax.driver import ty_to_cpp
+    from triton.compiler.code_generator import kernel_suffix
+    from triton.runtime.driver import driver
+
+    warp_size = int(getattr(driver.active.get_current_target(), "warp_size", 64))
+    spec = importlib.util.spec_from_file_location(source.stem, source)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+    kernel = getattr(mod, kernel_name)
+
+    grid = [g.strip() for g in grid_str.split(",")]
+    assert len(grid) == 3
+
+    sig_tokens = [s.strip() for s in signature_str.split(",")]
+    meta_sig = f"warps{num_warps}xstages{num_stages}"
+    sig_hash = hashlib.sha256(" ".join(sig_tokens + [meta_sig]).encode()).hexdigest()[:8]
+
+    def _parse_const(s):
+        try:
+            return int(s)
+        except ValueError:
+            pass
+        try:
+            return float(s)
+        except ValueError:
+            pass
+        return None
+
+    hints = {i: _parse_const(s.split(":")[1]) for i, s in enumerate(sig_tokens) if ":" in s}
+    hints = {k: v for k, v in hints.items() if v is not None}
+    constants = {i: _parse_const(s) for i, s in enumerate(sig_tokens)}
+    constants = {k: v for k, v in constants.items() if v is not None}
+    signature = {i: s.split(":")[0] for i, s in enumerate(sig_tokens) if i not in constants}
+
+    divisible_by_16 = [i for i, h in hints.items() if h == 16]
+    equal_to_1 = [i for i, h in hints.items() if h == 1]
+    attrs = triton.compiler.AttrsDescriptor(
+        divisible_by_16=divisible_by_16, equal_to_1=equal_to_1
+    )
+    for i in equal_to_1:
+        constants[i] = 1
+
+    src = triton.compiler.ASTSource(
+        fn=kernel, constants=constants, signature=signature, attrs=attrs
+    )
+    ccinfo = triton.compile(
+        src, options={"num_warps": num_warps, "num_stages": num_stages}
+    )
+
+    arg_names = []
+    arg_types = []
+    for i in signature.keys():
+        if i not in equal_to_1:
+            arg_names.append(kernel.arg_names[i])
+            arg_types.append(signature[i])
+
+    suffix = kernel_suffix(signature.values(), attrs)
+    func_name = "_".join([kernel_name, sig_hash, suffix])
+    triton_kernel_name = getattr(ccinfo.metadata, "name", kernel_name)
+    bin_bytes = ccinfo.asm["mcfatbin"]
+    hex_str = binascii.hexlify(bin_bytes).decode("ascii")
+    bin_data = ", ".join(f"0x{hex_str[i:i+2]}" for i in range(0, len(hex_str), 2))
+
+    sig_c = ", ".join(f"{ty_to_cpp(ty)} {name}" for name, ty in zip(arg_names, arg_types))
+    full_sig_c = ", ".join(
+        f"{ty_to_cpp(signature[i])} {kernel.arg_names[i]}" for i in signature.keys()
+    )
+    arg_ptrs = ", ".join(f"&{name}" for name in arg_names)
+    call_args = ", ".join(arg_names)
+    shared = int(ccinfo.metadata.shared)
+    block_x = int(num_warps) * warp_size
+
+    h_text = f"""#include <mcr/mc_runtime.h>
+#include <stdint.h>
+#include <inttypes.h>
+
+mcError_t {func_name}(mcStream_t stream, {sig_c});
+void load_{func_name}(void);
+void unload_{func_name}(void);
+"""
+    c_text = f"""#include <stdio.h>
+#include <stdint.h>
+#include <inttypes.h>
+#include <string.h>
+#include <stdlib.h>
+#include <mcr/mc_runtime.h>
+
+static inline void {func_name}_check(mcError_t code, const char *file, int line) {{
+  if (code != mcSuccess) {{
+    const char *str = mcGetErrorString(code);
+    fprintf(stderr, "Triton Error [MACA] at %s:%d: %s\\n", file, line, str ? str : "unknown");
+  }}
+}}
+
+#ifdef __cplusplus
+extern "C" {{
+#endif
+mcModule_t {func_name}_mod = NULL;
+mcFunction_t {func_name}_func = NULL;
+static const unsigned char {func_name}_mcfatbin[{len(bin_bytes)}] = {{ {bin_data} }};
+
+void unload_{func_name}(void) {{
+    if ({func_name}_mod != NULL) {{
+        {func_name}_check(mcModuleUnload({func_name}_mod), __FILE__, __LINE__);
+        {func_name}_mod = NULL;
+        {func_name}_func = NULL;
+    }}
+}}
+
+void load_{func_name}(void) {{
+    mcError_t err = mcModuleLoadData(&{func_name}_mod, (const void *){func_name}_mcfatbin);
+    if (err != mcSuccess) {{
+        {func_name}_check(err, __FILE__, __LINE__);
+        return;
+    }}
+    err = mcModuleGetFunction(&{func_name}_func, {func_name}_mod, "{triton_kernel_name}");
+    if (err != mcSuccess) {{
+        {func_name}_check(err, __FILE__, __LINE__);
+        return;
+    }}
+}}
+
+mcError_t {func_name}(mcStream_t stream, {sig_c}) {{
+    if ({func_name}_func == NULL) {{
+        load_{func_name}();
+    }}
+    unsigned int gX = (unsigned int)({grid[0]});
+    unsigned int gY = (unsigned int)({grid[1]});
+    unsigned int gZ = (unsigned int)({grid[2]});
+    void *args[{max(1, len(arg_names))}] = {{ {arg_ptrs if arg_ptrs else "NULL"} }};
+    if (gX * gY * gZ > 0) {{
+        return mcModuleLaunchKernel({func_name}_func, gX, gY, gZ, {block_x}, 1, 1, {shared}, stream, args, NULL);
+    }}
+    return mcSuccess;
+}}
+#ifdef __cplusplus
+}}
+#endif
+"""
+    h_file = out_path.with_suffix(f".{sig_hash}_{suffix}.h")
+    c_file = out_path.with_suffix(f".{sig_hash}_{suffix}.c")
+    h_file.write_text(h_text, encoding="utf-8")
+    c_file.write_text(c_text, encoding="utf-8")
+
+    linked_h = linked_path.with_suffix(".h")
+    linked_c = linked_path.with_suffix(".c")
+    linked_h.write_text(
+        f"#include <mcr/mc_runtime.h>\n#include <stdint.h>\n"
+        f"mcError_t {kernel_name}_default(mcStream_t stream, {full_sig_c});\n",
+        encoding="utf-8",
+    )
+    linked_c.write_text(
+        f"#include <mcr/mc_runtime.h>\n#include <stdint.h>\n"
+        f"#ifdef __cplusplus\nextern \"C\" {{\n#endif\n"
+        f"mcError_t {func_name}(mcStream_t stream, {sig_c});\n"
+        f"mcError_t {kernel_name}_default(mcStream_t stream, {full_sig_c}) {{\n"
+        f"    return {func_name}(stream, {call_args});\n"
+        f"}}\n"
+        f"#ifdef __cplusplus\n}}\n#endif\n",
+        encoding="utf-8",
+    )
+    return (h_file,), (c_file,), (func_name,)
+
+
+def _triton_context_guard_source_metax(kernel_names: tuple[str, ...]) -> str:
+    declarations = "\n".join(
+        (
+            f'extern "C" mcModule_t {name}_mod;\n'
+            f'extern "C" mcFunction_t {name}_func;\n'
+            f'extern "C" void load_{name}(void);'
+        )
+        for name in kernel_names
+    )
+    resets_and_loads = "\n".join(
+        (
+            f"        {name}_mod = nullptr;\n"
+            f"        {name}_func = nullptr;\n"
+            f"        load_{name}();\n"
+            f"        if ({name}_mod == nullptr || {name}_func == nullptr) {{\n"
+            "            launch_mutex.unlock();\n"
+            "            return mcErrorInvalidResourceHandle;\n"
+            "        }"
+        )
+        for name in kernel_names
+    )
+    stores = "\n".join(
+        (
+            f"        state.modules[{index}] = {name}_mod;\n"
+            f"        state.functions[{index}] = {name}_func;"
+        )
+        for index, name in enumerate(kernel_names)
+    )
+    restores = "\n".join(
+        (
+            f"        {name}_mod = found->second.modules[{index}];\n"
+            f"        {name}_func = found->second.functions[{index}];"
+        )
+        for index, name in enumerate(kernel_names)
+    )
+    return f"""#include <array>
+#include <mcr/mc_runtime.h>
+#include <mutex>
+#include <unordered_map>
+
+{declarations}
+
+namespace {{
+struct State {{
+    std::array<mcModule_t, {len(kernel_names)}> modules{{}};
+    std::array<mcFunction_t, {len(kernel_names)}> functions{{}};
+}};
+
+std::mutex launch_mutex;
+std::unordered_map<MCcontext, State> context_states;
+}}
+
+extern "C" mcError_t ninetoothed_triton_enter(void) {{
+    launch_mutex.lock();
+
+    MCcontext context = nullptr;
+    mcError_t result = mcCtxGetCurrent(&context);
+
+    if (result != mcSuccess) {{
+        launch_mutex.unlock();
+        return result;
+    }}
+
+    if (context == nullptr) {{
+        int dev = 0;
+        mcGetDevice(&dev);
+        result = mcDevicePrimaryCtxRetain(&context, dev);
+        if (result != mcSuccess) {{
+            launch_mutex.unlock();
+            return result;
+        }}
+        result = mcCtxSetCurrent(context);
+        if (result != mcSuccess) {{
+            launch_mutex.unlock();
+            return result;
+        }}
+    }}
+
+    try {{
+        auto found = context_states.find(context);
+
+        if (found == context_states.end()) {{
+{resets_and_loads}
+
+            State state{{}};
+{stores}
+            context_states.emplace(context, state);
+        }} else {{
+{restores}
+        }}
+    }} catch (...) {{
+        launch_mutex.unlock();
+        return mcErrorMemoryAllocation;
+    }}
+
+    return mcSuccess;
+}}
+
+extern "C" void ninetoothed_triton_leave(void) {{
+    launch_mutex.unlock();
+}}
+"""
+
+
 def _compile_aot_library(compilation, source: Path, library: Path) -> None:
     _ensure_c_compiler()
     artifact = compilation.artifact
@@ -974,6 +1268,45 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
     environment = os.environ.copy()
     TRITON_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     environment["TRITON_CACHE_DIR"] = str(TRITON_CACHE_DIR)
+
+    if _is_metax_triton_backend():
+        with tempfile.TemporaryDirectory(dir=library.parent) as temporary_dir:
+            temporary = Path(temporary_dir)
+            compiled = temporary / "compiled"
+            linked = temporary / "linked"
+            headers, sources, kernel_names = _compile_metax_aot_sources(
+                source, kernel_name, signature, grid, num_warps, num_stages, compiled, linked
+            )
+            context_guard = temporary / "ninetoothed_triton_context_guard.cpp"
+            context_guard.write_text(
+                _triton_context_guard_source_metax(kernel_names),
+                encoding="utf-8",
+            )
+            maca_path = os.environ.get("MACA_PATH", "/opt/maca")
+            output = temporary / library.name
+            subprocess.run(
+                [
+                    "g++",
+                    "-shared",
+                    "-std=c++17",
+                    "-fPIC",
+                    "-pthread",
+                    "-O3",
+                    f"-I{maca_path}/include",
+                    *(str(path) for path in sources),
+                    str(linked.with_suffix(".c")),
+                    str(context_guard),
+                    f"-L{maca_path}/lib",
+                    f"-Wl,-rpath,{maca_path}/lib",
+                    "-lmcruntime",
+                    "-o",
+                    str(output),
+                ],
+                check=True,
+            )
+            os.replace(output, library)
+            _write_cpp_sources(compilation, sources, linked, context_guard, library)
+        return
 
     with tempfile.TemporaryDirectory(dir=library.parent) as temporary_dir:
         temporary = Path(temporary_dir)
@@ -1060,9 +1393,10 @@ def _write_cpp_sources(compilation, sources, linked, context_guard, library):
     name = compilation.artifact.kernel_name
     enter = f"{name}_triton_enter"
     leave = f"{name}_triton_leave"
+    header_inc = "<mcr/mc_runtime.h>" if _is_metax_triton_backend() else "<cuda.h>"
     files = {
         f"{name}.triton.{path.stem}.cpp": (
-            '#include <cstdlib>\n#include <cuda.h>\nextern "C" {\n'
+            f'#include <cstdlib>\n#include {header_inc}\nextern "C" {{\n'
             + path.read_text(encoding="utf-8")
             + "\n}\n"
         )

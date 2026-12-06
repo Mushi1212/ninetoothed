@@ -95,6 +95,40 @@ def _scalar_type(dtype):
     raise TypeError(f"C++ export does not support scalar dtype {dtype!r}.")
 
 
+
+def _triton_driver_backend():
+    """Return 'maca' when running on MetaX Triton, else 'cuda'."""
+    try:
+        from triton.runtime.driver import driver
+
+        target = driver.active.get_current_target()
+        if getattr(target, "backend", None) == "maca":
+            return "maca"
+    except Exception:
+        pass
+    return "cuda"
+
+
+def _driver_tokens():
+    if _triton_driver_backend() == "maca":
+        return {
+            "header": "<mcr/mc_runtime.h>",
+            "stream": "mcStream_t",
+            "devptr": "mcDeviceptr_t",
+            "result": "mcError_t",
+            "success": "mcSuccess",
+            "invalid": "mcErrorInvalidValue",
+        }
+    return {
+        "header": "<cuda.h>",
+        "stream": "CUstream",
+        "devptr": "CUdeviceptr",
+        "result": "CUresult",
+        "success": "CUDA_SUCCESS",
+        "invalid": "CUDA_ERROR_INVALID_VALUE",
+    }
+
+
 def wrapper_source(compilation, enter_name, leave_name):
     """Adapt the public tensor ABI to one guarded Triton AOT launcher."""
     abi = compilation.launch_abi
@@ -155,8 +189,9 @@ def wrapper_source(compilation, enter_name, leave_name):
         expected = expected if expected is not None else observed[0]
         checks.extend(f"{actual} != {expected}" for actual in observed)
 
-    types = ["CUstream"]
-    values = ["static_cast<CUstream>(stream)"]
+    drv = _driver_tokens()
+    types = [drv["stream"]]
+    values = [f"static_cast<{drv['stream']}>(stream)"]
 
     for binding in abi.kernel_args:
         public = names.get(binding.source)
@@ -182,8 +217,8 @@ def wrapper_source(compilation, enter_name, leave_name):
 
         if binding.kind == "tensor":
             type_, value = (
-                "CUdeviceptr",
-                f"reinterpret_cast<CUdeviceptr>({public}.data)",
+                drv["devptr"],
+                f"reinterpret_cast<{drv['devptr']}>({public}.data)",
             )
         elif binding.kind == "scalar":
             type_ = _scalar_type(specs[binding.source].dtype)
@@ -202,20 +237,20 @@ def wrapper_source(compilation, enter_name, leave_name):
         types.append(type_)
         values.append(value)
 
-    body = [f"    if ({check}) return CUDA_ERROR_INVALID_VALUE;" for check in checks]
+    body = [f"    if ({check}) return {drv['invalid']};" for check in checks]
 
     if empty:
-        body.append(f"    if ({' || '.join(empty)}) return CUDA_SUCCESS;")
+        body.append(f"    if ({' || '.join(empty)}) return {drv['success']};")
 
     if pointer_checks:
         body.append(
-            f"    if ({' || '.join(pointer_checks)}) return CUDA_ERROR_INVALID_VALUE;"
+            f"    if ({' || '.join(pointer_checks)}) return {drv['invalid']};"
         )
 
     body.extend(
         (
-            f"    CUresult result = {enter_name}();",
-            "    if (result != CUDA_SUCCESS) return result;",
+            f"    {drv['result']} result = {enter_name}();",
+            f"    if (result != {drv['success']}) return result;",
             f"    result = {kernel_name}_kernel_default({', '.join(values)});",
             f"    {leave_name}();",
             "    return result;",
@@ -224,9 +259,9 @@ def wrapper_source(compilation, enter_name, leave_name):
     signature = _signature(f"{kernel_name}_variant", abi.public_args)
 
     return (
-        '#include "ninetoothed.h"\n#include <cuda.h>\n#include <stdint.h>\n\n'
-        f'extern "C" CUresult {kernel_name}_kernel_default({", ".join(types)});\n'
-        f'extern "C" CUresult {enter_name}(void);\n'
+        f'#include "ninetoothed.h"\n#include {drv["header"]}\n#include <stdint.h>\n\n'
+        f'extern "C" {drv["result"]} {kernel_name}_kernel_default({", ".join(types)});\n'
+        f'extern "C" {drv["result"]} {enter_name}(void);\n'
         f'extern "C" void {leave_name}(void);\n\n'
         f'extern "C" {signature} {{\n' + "\n".join(body) + "\n}\n"
     )
@@ -344,12 +379,13 @@ def write_dispatcher(kernel_name, runtime_names, variants, output_dir):
         '#include "ninetoothed.h"\n\n#ifdef __cplusplus\nextern "C"\n#endif\n'
         f"{signature};\n\n#endif\n"
     )
+    drv = _driver_tokens()
     source = (
-        f'#include "{kernel_name}.h"\n#include <cuda.h>\n\n'
+        f'#include "{kernel_name}.h"\n#include {drv["header"]}\n\n'
         + "\n".join(declarations)
         + f'\n\nextern "C" {signature} {{\n'
         + "\n".join(branches)
-        + "\n    return CUDA_ERROR_INVALID_VALUE;\n}\n"
+        + f"\n    return {drv['invalid']};\n}}\n"
     )
     directory = Path(output_dir)
     write_header(directory)
