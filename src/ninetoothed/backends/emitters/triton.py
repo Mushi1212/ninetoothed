@@ -779,10 +779,9 @@ _EXP_INPUT = """
 @triton.jit
 def _nt_exp_input(value):
     tensor_value = _nt_cast_like(value, value)
-    if tensor_value.dtype == tl.float16 or tensor_value.dtype == tl.bfloat16:
-        return tensor_value.to(tl.float32)
-    else:
+    if tensor_value.dtype == tl.float64:
         return tensor_value
+    return tensor_value.to(tl.float32)
 """
 
 
