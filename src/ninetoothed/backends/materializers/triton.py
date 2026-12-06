@@ -977,7 +977,7 @@ def _is_metax_triton_backend() -> bool:
 def _compile_metax_aot_sources(
     source: Path,
     kernel_name: str,
-    signature_str: str,
+    signatures: tuple[str, ...],
     grid_str: str,
     num_warps: int,
     num_stages: int,
@@ -1002,10 +1002,6 @@ def _compile_metax_aot_sources(
     grid = [g.strip() for g in grid_str.split(",")]
     assert len(grid) == 3
 
-    sig_tokens = [s.strip() for s in signature_str.split(",")]
-    meta_sig = f"warps{num_warps}xstages{num_stages}"
-    sig_hash = hashlib.sha256(" ".join(sig_tokens + [meta_sig]).encode()).hexdigest()[:8]
-
     def _parse_const(s):
         try:
             return int(s)
@@ -1017,51 +1013,73 @@ def _compile_metax_aot_sources(
             pass
         return None
 
-    hints = {i: _parse_const(s.split(":")[1]) for i, s in enumerate(sig_tokens) if ":" in s}
-    hints = {k: v for k, v in hints.items() if v is not None}
-    constants = {i: _parse_const(s) for i, s in enumerate(sig_tokens)}
-    constants = {k: v for k, v in constants.items() if v is not None}
-    signature = {i: s.split(":")[0] for i, s in enumerate(sig_tokens) if i not in constants}
+    h_files: list[Path] = []
+    c_files: list[Path] = []
+    func_names: list[str] = []
+    variant_decls: list[str] = []
+    variant_branches: list[str] = []
+    full_sig_c = ""
 
-    divisible_by_16 = [i for i, h in hints.items() if h == 16]
-    equal_to_1 = [i for i, h in hints.items() if h == 1]
-    attrs = triton.compiler.AttrsDescriptor(
-        divisible_by_16=divisible_by_16, equal_to_1=equal_to_1
-    )
-    for i in equal_to_1:
-        constants[i] = 1
+    for sig_index, signature_str in enumerate(signatures):
+        sig_tokens = [s.strip() for s in signature_str.split(",")]
+        meta_sig = f"warps{num_warps}xstages{num_stages}"
+        sig_hash = hashlib.sha256(
+            " ".join(sig_tokens + [meta_sig]).encode()
+        ).hexdigest()[:8]
 
-    src = triton.compiler.ASTSource(
-        fn=kernel, constants=constants, signature=signature, attrs=attrs
-    )
-    ccinfo = triton.compile(
-        src, options={"num_warps": num_warps, "num_stages": num_stages}
-    )
+        hints = {
+            i: _parse_const(s.split(":")[1]) for i, s in enumerate(sig_tokens) if ":" in s
+        }
+        hints = {k: v for k, v in hints.items() if v is not None}
+        constants = {i: _parse_const(s) for i, s in enumerate(sig_tokens)}
+        constants = {k: v for k, v in constants.items() if v is not None}
+        signature = {
+            i: s.split(":")[0] for i, s in enumerate(sig_tokens) if i not in constants
+        }
 
-    arg_names = []
-    arg_types = []
-    for i in signature.keys():
-        if i not in equal_to_1:
-            arg_names.append(kernel.arg_names[i])
-            arg_types.append(signature[i])
+        divisible_by_16 = [i for i, h in hints.items() if h == 16]
+        equal_to_1 = [i for i, h in hints.items() if h == 1]
+        attrs = triton.compiler.AttrsDescriptor(
+            divisible_by_16=divisible_by_16, equal_to_1=equal_to_1
+        )
+        for i in equal_to_1:
+            constants[i] = 1
 
-    suffix = kernel_suffix(signature.values(), attrs)
-    func_name = "_".join([kernel_name, sig_hash, suffix])
-    triton_kernel_name = getattr(ccinfo.metadata, "name", kernel_name)
-    bin_bytes = ccinfo.asm["mcfatbin"]
-    hex_str = binascii.hexlify(bin_bytes).decode("ascii")
-    bin_data = ", ".join(f"0x{hex_str[i:i+2]}" for i in range(0, len(hex_str), 2))
+        src = triton.compiler.ASTSource(
+            fn=kernel, constants=constants, signature=signature, attrs=attrs
+        )
+        ccinfo = triton.compile(
+            src, options={"num_warps": num_warps, "num_stages": num_stages}
+        )
 
-    sig_c = ", ".join(f"{ty_to_cpp(ty)} {name}" for name, ty in zip(arg_names, arg_types))
-    full_sig_c = ", ".join(
-        f"{ty_to_cpp(signature[i])} {kernel.arg_names[i]}" for i in signature.keys()
-    )
-    arg_ptrs = ", ".join(f"&{name}" for name in arg_names)
-    call_args = ", ".join(arg_names)
-    shared = int(ccinfo.metadata.shared)
-    block_x = int(num_warps) * warp_size
+        arg_names = []
+        arg_types = []
+        for i in signature.keys():
+            if i not in equal_to_1:
+                arg_names.append(kernel.arg_names[i])
+                arg_types.append(signature[i])
 
-    h_text = f"""#include <mcr/mc_runtime.h>
+        suffix = kernel_suffix(signature.values(), attrs)
+        func_name = "_".join([kernel_name, sig_hash, suffix])
+        triton_kernel_name = getattr(ccinfo.metadata, "name", kernel_name)
+        bin_bytes = ccinfo.asm["mcfatbin"]
+        hex_str = binascii.hexlify(bin_bytes).decode("ascii")
+        bin_data = ", ".join(f"0x{hex_str[i:i+2]}" for i in range(0, len(hex_str), 2))
+
+        sig_c = ", ".join(
+            f"{ty_to_cpp(ty)} {name}" for name, ty in zip(arg_names, arg_types)
+        )
+        if sig_index == 0:
+            full_sig_c = ", ".join(
+                f"{ty_to_cpp(signature[i])} {kernel.arg_names[i]}"
+                for i in signature.keys()
+            )
+        arg_ptrs = ", ".join(f"&{name}" for name in arg_names)
+        call_args = ", ".join(arg_names)
+        shared = int(ccinfo.metadata.shared)
+        block_x = int(num_warps) * warp_size
+
+        h_text = f"""#include <mcr/mc_runtime.h>
 #include <stdint.h>
 #include <inttypes.h>
 
@@ -1069,7 +1087,7 @@ mcError_t {func_name}(mcStream_t stream, {sig_c});
 void load_{func_name}(void);
 void unload_{func_name}(void);
 """
-    c_text = f"""#include <stdio.h>
+        c_text = f"""#include <stdio.h>
 #include <stdint.h>
 #include <inttypes.h>
 #include <string.h>
@@ -1128,10 +1146,35 @@ mcError_t {func_name}(mcStream_t stream, {sig_c}) {{
 }}
 #endif
 """
-    h_file = out_path.with_suffix(f".{sig_hash}_{suffix}.h")
-    c_file = out_path.with_suffix(f".{sig_hash}_{suffix}.c")
-    h_file.write_text(h_text, encoding="utf-8")
-    c_file.write_text(c_text, encoding="utf-8")
+        h_file = out_path.with_suffix(f".{sig_hash}_{suffix}.h")
+        c_file = out_path.with_suffix(f".{sig_hash}_{suffix}.c")
+        h_file.write_text(h_text, encoding="utf-8")
+        c_file.write_text(c_text, encoding="utf-8")
+        h_files.append(h_file)
+        c_files.append(c_file)
+        func_names.append(func_name)
+        variant_decls.append(f"mcError_t {func_name}(mcStream_t stream, {sig_c});")
+
+        conditions = [f"({kernel.arg_names[i]} == 1)" for i in equal_to_1]
+        conditions.extend(
+            f"(((uintptr_t)({kernel.arg_names[i]}) & 15u) == 0u)"
+            for i in divisible_by_16
+        )
+        if conditions:
+            cond_expr = " && ".join(conditions)
+            variant_branches.append(
+                f"    if ({cond_expr}) {{\n"
+                f"        return {func_name}(stream, {call_args});\n"
+                f"    }}"
+            )
+        else:
+            variant_branches.append(f"    return {func_name}(stream, {call_args});")
+
+    # Prefer specialized (conditional) variants before the generic fallback.
+    conditional_branches = [b for b in variant_branches if b.lstrip().startswith("if ")]
+    fallback_branches = [b for b in variant_branches if not b.lstrip().startswith("if ")]
+    dispatch_body = "\n".join(conditional_branches + fallback_branches)
+    decls_text = "\n".join(variant_decls)
 
     linked_h = linked_path.with_suffix(".h")
     linked_c = linked_path.with_suffix(".c")
@@ -1143,14 +1186,14 @@ mcError_t {func_name}(mcStream_t stream, {sig_c}) {{
     linked_c.write_text(
         f"#include <mcr/mc_runtime.h>\n#include <stdint.h>\n"
         f"#ifdef __cplusplus\nextern \"C\" {{\n#endif\n"
-        f"mcError_t {func_name}(mcStream_t stream, {sig_c});\n"
+        f"{decls_text}\n"
         f"mcError_t {kernel_name}_default(mcStream_t stream, {full_sig_c}) {{\n"
-        f"    return {func_name}(stream, {call_args});\n"
+        f"{dispatch_body}\n"
         f"}}\n"
         f"#ifdef __cplusplus\n}}\n#endif\n",
         encoding="utf-8",
     )
-    return (h_file,), (c_file,), (func_name,)
+    return tuple(h_files), tuple(c_files), tuple(func_names)
 
 
 def _triton_context_guard_source_metax(kernel_names: tuple[str, ...]) -> str:
@@ -1262,6 +1305,12 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
     artifact = compilation.artifact
     kernel_name = f"{artifact.kernel_name}_kernel"
     signature = _compile_signature(compilation)
+    contig_signature = _compile_contiguous_signature(compilation)
+    signatures = (
+        (signature, contig_signature)
+        if contig_signature is not None and contig_signature != signature
+        else (signature,)
+    )
     grid = _compile_grid(compilation)
     num_warps, num_stages = _compile_schedule(compilation)
     library.parent.mkdir(parents=True, exist_ok=True)
@@ -1275,7 +1324,14 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
             compiled = temporary / "compiled"
             linked = temporary / "linked"
             headers, sources, kernel_names = _compile_metax_aot_sources(
-                source, kernel_name, signature, grid, num_warps, num_stages, compiled, linked
+                source,
+                kernel_name,
+                signatures,
+                grid,
+                num_warps,
+                num_stages,
+                compiled,
+                linked,
             )
             context_guard = temporary / "ninetoothed_triton_context_guard.cpp"
             context_guard.write_text(
@@ -1312,30 +1368,31 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
         temporary = Path(temporary_dir)
         compiled = temporary / "compiled"
         linked = temporary / "linked"
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "triton.tools.compile",
-                str(source),
-                "--kernel-name",
-                kernel_name,
-                "--signature",
-                signature,
-                "--grid",
-                grid,
-                "--num-warps",
-                str(num_warps),
-                "--num-stages",
-                str(num_stages),
-                "--out-name",
-                kernel_name,
-                "--out-path",
-                str(compiled),
-            ],
-            check=True,
-            env=environment,
-        )
+        for sig in signatures:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "triton.tools.compile",
+                    str(source),
+                    "--kernel-name",
+                    kernel_name,
+                    "--signature",
+                    sig,
+                    "--grid",
+                    grid,
+                    "--num-warps",
+                    str(num_warps),
+                    "--num-stages",
+                    str(num_stages),
+                    "--out-name",
+                    kernel_name,
+                    "--out-path",
+                    str(compiled),
+                ],
+                check=True,
+                env=environment,
+            )
         headers = tuple(temporary.glob("compiled.*.h"))
         sources = tuple(temporary.glob("compiled.*.c"))
 
@@ -1583,13 +1640,14 @@ extern "C" void ninetoothed_triton_leave(void) {{
 """
 
 
-def _compile_signature(compilation) -> str:
+def _compile_signature(compilation, *, contiguous_hints: bool = False) -> str:
     specs = {spec.name: spec for spec in compilation.kernel.tensors}
     values = []
 
     for binding in compilation.launch_abi.kernel_args:
         if binding.kind in {"tensor", "jagged_values", "jagged_offsets"}:
-            values.append(f"*{_triton_dtype(specs[binding.source].dtype)}")
+            suffix = ":16" if contiguous_hints else ""
+            values.append(f"*{_triton_dtype(specs[binding.source].dtype)}{suffix}")
         elif binding.kind == "scalar":
             values.append(_triton_scalar_dtype(specs[binding.source].dtype))
         elif binding.kind in {"constexpr", "meta"}:
@@ -1597,6 +1655,14 @@ def _compile_signature(compilation) -> str:
                 raise ValueError(f"Triton AOT requires a value for `{binding.name}`.")
 
             values.append(str(binding.value))
+        elif (
+            contiguous_hints
+            and binding.kind == "stride"
+            and binding.source in specs
+            and specs[binding.source].ndim >= 1
+            and binding.dim == specs[binding.source].ndim - 1
+        ):
+            values.append("i64:1")
         else:
             values.append("i64")
 
@@ -1610,6 +1676,20 @@ def _compile_signature(compilation) -> str:
     values.append(str(_compile_block(compilation)))
 
     return ",".join(values)
+
+
+def _compile_contiguous_signature(compilation) -> str | None:
+    specs = {spec.name: spec for spec in compilation.kernel.tensors}
+    has_inner_stride = any(
+        binding.kind == "stride"
+        and binding.source in specs
+        and specs[binding.source].ndim >= 1
+        and binding.dim == specs[binding.source].ndim - 1
+        for binding in compilation.launch_abi.kernel_args
+    )
+    if not has_inner_stride:
+        return None
+    return _compile_signature(compilation, contiguous_hints=True)
 
 
 def _triton_dtype(dtype) -> str:
