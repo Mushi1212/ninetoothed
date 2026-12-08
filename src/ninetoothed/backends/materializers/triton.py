@@ -974,6 +974,422 @@ def _is_metax_triton_backend() -> bool:
         return False
 
 
+def _is_ascend_triton_backend() -> bool:
+    try:
+        from triton.runtime.driver import driver
+
+        target = driver.active.get_current_target()
+        return getattr(target, "backend", None) == "npu"
+    except Exception:
+        return False
+
+
+def _ascend_ty_to_cpp(ty: str) -> tuple[str, int]:
+    """Map Triton type string to (C++ type, alignment in packed Args struct)."""
+    if ty.startswith("*"):
+        return "void*", 8
+    mapping = {
+        "i1": ("int8_t", 1),
+        "i8": ("int8_t", 1),
+        "u8": ("uint8_t", 1),
+        "i16": ("int16_t", 2),
+        "u16": ("uint16_t", 2),
+        "i32": ("int32_t", 4),
+        "u32": ("uint32_t", 4),
+        "i64": ("int64_t", 8),
+        "u64": ("uint64_t", 8),
+        "fp32": ("float", 4),
+        "fp64": ("double", 8),
+    }
+    if ty not in mapping:
+        raise ValueError(f"Unsupported Ascend Triton AOT scalar type: {ty!r}")
+    return mapping[ty]
+
+
+_ASCEND_RT_EXTERN_DECL = """extern "C" {
+typedef int32_t rtError_t;
+typedef void* rtStream_t;
+typedef struct {
+  uint32_t magic;
+  uint32_t version;
+  const void* data;
+  uint64_t length;
+} rtDevBinary_t;
+constexpr uint32_t RT_DEV_BINARY_MAGIC_ELF = 0x43554245U;
+constexpr uint32_t RT_DEV_BINARY_MAGIC_ELF_AIVEC = 0x41415246U;
+rtError_t rtDevBinaryRegister(const rtDevBinary_t* bin, void** handle);
+rtError_t rtFunctionRegister(void* binHandle, const void* stubFunc,
+                             const char* stubName, const void* devFunc,
+                             uint32_t funcMode);
+rtError_t rtGetC2cCtrlAddr(uint64_t* addr, uint32_t* len);
+rtError_t rtKernelLaunch(const void* stubFunc, uint32_t blockDim, void* args,
+                         uint32_t argsSize, void* smDesc, rtStream_t stm);
+}"""
+
+
+def _format_ascend_c_bytes(data: bytes) -> str:
+    hex_bytes = [f"0x{b:02x}" for b in data]
+    return "\n".join(
+        "    " + ", ".join(hex_bytes[i : i + 16]) + ","
+        for i in range(0, len(hex_bytes), 16)
+    )
+
+
+def compile_ascend_triton_variant(fn, *, signature: dict, constants: dict) -> dict:
+    """Compile one Triton kernel variant to Ascend npubin bytes + runtime metadata."""
+    import triton
+
+    src = triton.compiler.ASTSource(fn=fn, signature=signature, constants=constants)
+    cc = triton.compile(src)
+    md = cc.metadata._asdict() if hasattr(cc.metadata, "_asdict") else dict(vars(cc.metadata))
+    return {
+        "npubin": cc.asm["npubin"],
+        "kernel_name": md["kernel_name"],
+        "mix_mode": md.get("mix_mode", "aiv"),
+        "workspace_size": int(md.get("workspace_size", 0) or 0),
+    }
+
+
+def build_ascend_aot_module(
+    *,
+    output_dir: str | Path,
+    op_name: str,
+    header_code: str,
+    stub_cpp_code: str,
+    kernel_fn,
+    variants: list[dict],
+    extra_cpp_preamble: str,
+    workspace_fn_code: str,
+    launch_fn_code: str,
+) -> tuple[Path, Path]:
+    """Emit AOT Ascend npubin C++ header/source for a NineToothed operator.
+
+    Each entry in `variants` must provide:
+      - `signature`: dict of param_name -> Triton type string
+      - `constants`: dict of constexpr_name -> value
+      - `dispatch_cond`: C++ boolean expression selecting this variant
+    """
+    out_dir = Path(output_dir) / op_name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    header_path = out_dir / f"infini_ops_ninetoothed_{op_name}.h"
+    cpp_path = out_dir / f"infini_ops_ninetoothed_{op_name}.cpp"
+    header_path.write_text(header_code, encoding="utf-8")
+
+    if not _is_ascend_triton_backend():
+        cpp_path.write_text(stub_cpp_code, encoding="utf-8")
+        return header_path, cpp_path
+
+    bin_decls = []
+    reg_entries = []
+    ws_cases = []
+    dispatch_cases = []
+
+    for idx, var in enumerate(variants):
+        compiled = compile_ascend_triton_variant(
+            kernel_fn, signature=var["signature"], constants=var["constants"]
+        )
+        npubin = compiled["npubin"]
+        kname = compiled["kernel_name"]
+        ws_per_block = compiled["workspace_size"]
+        magic = (
+            "RT_DEV_BINARY_MAGIC_ELF_AIVEC"
+            if compiled["mix_mode"] == "aiv"
+            else "RT_DEV_BINARY_MAGIC_ELF"
+        )
+        cond = var["dispatch_cond"]
+        bin_decls.append(
+            f"static const unsigned char kBin_{idx}[] = {{\n"
+            f"{_format_ascend_c_bytes(npubin)}\n}};\n"
+            f"static size_t kStub_{idx} = 0;\n"
+            f"static constexpr uint64_t kWsPerBlock_{idx} = {ws_per_block}ULL;\n"
+        )
+        reg_entries.append(
+            f'  RegisterVariant({idx}, kBin_{idx}, sizeof(kBin_{idx}), {magic}, '
+            f'"{kname}", "nt_{op_name}_stub_{idx}", &kStub_{idx});'
+        )
+        ws_cases.append(f"  if ({cond}) ws_per_block = kWsPerBlock_{idx};")
+        dispatch_cases.append(f"  if ({cond}) stub = &kStub_{idx};")
+
+    n_var = len(variants)
+    handles_init = ", ".join(["nullptr"] * n_var)
+    cpp_src = (
+        f'#include "{op_name}/infini_ops_ninetoothed_{op_name}.h"\n\n'
+        f"#include <cstddef>\n#include <cstdint>\n#include <mutex>\n\n"
+        f"{_ASCEND_RT_EXTERN_DECL}\n\n"
+        f"{extra_cpp_preamble}\n"
+        f"namespace {{\n\n"
+        f'{"".join(bin_decls)}\n'
+        f"static void* kDevBinHandles[{n_var}] = {{{handles_init}}};\n"
+        f"static std::once_flag kInitOnce;\n\n"
+        f"static void RegisterVariant(int idx, const unsigned char* data, size_t len,\n"
+        f"                            uint32_t magic, const char* kname,\n"
+        f"                            const char* stub_name, void* stub_ptr) {{\n"
+        f"  rtDevBinary_t devbin{{magic, 0, data, len}};\n"
+        f"  if (rtDevBinaryRegister(&devbin, &kDevBinHandles[idx]) == 0) {{\n"
+        f"    rtFunctionRegister(kDevBinHandles[idx], stub_ptr, stub_name,\n"
+        f"                       const_cast<char*>(kname), 0);\n"
+        f"  }}\n"
+        f"}}\n\n"
+        f"static void EnsureRegistered() {{\n"
+        f"  std::call_once(kInitOnce, []() {{\n"
+        f'{chr(10).join(reg_entries)}\n'
+        f"  }});\n"
+        f"}}\n\n"
+        f"}}  // namespace\n\n"
+        f"{workspace_fn_code.format(ws_cases=chr(10).join(ws_cases))}\n\n"
+        f"{launch_fn_code.format(dispatch_cases=chr(10).join(dispatch_cases))}\n"
+    )
+    cpp_path.write_text(cpp_src, encoding="utf-8")
+    return header_path, cpp_path
+
+
+def _compile_ascend_aot_sources(
+    source: Path,
+    kernel_name: str,
+    signatures: tuple[str, ...],
+    grid_str: str,
+    num_warps: int,
+    num_stages: int,
+    out_path: Path,
+    linked_path: Path,
+) -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[str, ...]]:
+    import hashlib
+    import importlib.util
+    import triton
+
+    spec = importlib.util.spec_from_file_location(source.stem, source)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+    kernel = getattr(mod, kernel_name)
+
+    grid = [g.strip() for g in grid_str.split(",")]
+    assert len(grid) == 3
+
+    def _parse_const(s):
+        try:
+            return int(s)
+        except ValueError:
+            pass
+        try:
+            return float(s)
+        except ValueError:
+            pass
+        return None
+
+    h_files: list[Path] = []
+    c_files: list[Path] = []
+    func_names: list[str] = []
+    variant_decls: list[str] = []
+    variant_branches: list[str] = []
+    full_sig_c = ""
+
+    for sig_index, signature_str in enumerate(signatures):
+        sig_tokens = [s.strip() for s in signature_str.split(",")]
+        sig_hash = hashlib.sha256(
+            " ".join(sig_tokens + [f"w{num_warps}s{num_stages}"]).encode()
+        ).hexdigest()[:8]
+
+        hints = {
+            i: _parse_const(s.split(":")[1]) for i, s in enumerate(sig_tokens) if ":" in s
+        }
+        hints = {k: v for k, v in hints.items() if v is not None}
+        constants_idx = {i: _parse_const(s) for i, s in enumerate(sig_tokens)}
+        constants_idx = {k: v for k, v in constants_idx.items() if v is not None}
+        equal_to_1 = [i for i, h in hints.items() if h == 1]
+        divisible_by_16 = [i for i, h in hints.items() if h == 16]
+
+        sig_dict = {}
+        const_dict = {}
+        arg_names = []
+        arg_types = []
+        for i, tok in enumerate(sig_tokens):
+            name = kernel.arg_names[i]
+            if i in constants_idx:
+                sig_dict[name] = "constexpr"
+                const_dict[name] = constants_idx[i]
+            elif i in equal_to_1:
+                sig_dict[name] = "constexpr"
+                const_dict[name] = 1
+            else:
+                ty = tok.split(":")[0]
+                sig_dict[name] = ty
+                arg_names.append(name)
+                arg_types.append(ty)
+
+        compiled = compile_ascend_triton_variant(
+            kernel, signature=sig_dict, constants=const_dict
+        )
+        npubin = compiled["npubin"]
+        triton_kname = compiled["kernel_name"]
+        ws_per_block = compiled["workspace_size"]
+        magic = (
+            "RT_DEV_BINARY_MAGIC_ELF_AIVEC"
+            if compiled["mix_mode"] == "aiv"
+            else "RT_DEV_BINARY_MAGIC_ELF"
+        )
+
+        func_name = f"{kernel_name}_{sig_hash}_v{sig_index}"
+        sig_c = ", ".join(
+            f"{_ascend_ty_to_cpp(ty)[0]} {name}" for name, ty in zip(arg_names, arg_types)
+        )
+        if sig_index == 0:
+            full_sig_c = ", ".join(
+                f"{_ascend_ty_to_cpp(sig_tokens[i].split(':')[0])[0]} {kernel.arg_names[i]}"
+                for i in range(len(sig_tokens))
+                if i not in constants_idx
+            )
+        call_args = ", ".join(arg_names)
+
+        args_fields = "\n".join(
+            f"        {_ascend_ty_to_cpp(ty)[0]} {name} __attribute__((aligned({_ascend_ty_to_cpp(ty)[1]})));"
+            for name, ty in zip(arg_names, arg_types)
+        )
+        args_init = ", ".join(arg_names)
+        args_init_prefix = f"{args_init}, " if args_init else ""
+
+        h_text = (
+            f"#include <acl/acl.h>\n#include <stdint.h>\n"
+            f"#ifdef __cplusplus\nextern \"C\" {{\n#endif\n"
+            f"aclError {func_name}(aclrtStream stream, {sig_c});\n"
+            f"void load_{func_name}(void);\n"
+            f"void unload_{func_name}(void);\n"
+            f"#ifdef __cplusplus\n}}\n#endif\n"
+        )
+        c_text = f"""#include <acl/acl.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <mutex>
+
+{_ASCEND_RT_EXTERN_DECL}
+
+static const unsigned char {func_name}_npubin[{len(npubin)}] = {{
+{_format_ascend_c_bytes(npubin)}
+}};
+static void* {func_name}_bin_handle = nullptr;
+static size_t {func_name}_stub = 0;
+static std::once_flag {func_name}_once;
+
+extern "C" void load_{func_name}(void) {{
+    std::call_once({func_name}_once, []() {{
+        rtDevBinary_t devbin{{{magic}, 0, {func_name}_npubin, sizeof({func_name}_npubin)}};
+        if (rtDevBinaryRegister(&devbin, &{func_name}_bin_handle) == 0) {{
+            rtFunctionRegister({func_name}_bin_handle, &{func_name}_stub,
+                               "{func_name}_stub", const_cast<char*>("{triton_kname}"), 0);
+        }}
+    }});
+}}
+
+extern "C" void unload_{func_name}(void) {{}}
+
+extern "C" aclError {func_name}(aclrtStream stream, {sig_c}) {{
+    load_{func_name}();
+    int32_t gX = (int32_t)({grid[0]});
+    int32_t gY = (int32_t)({grid[1]});
+    int32_t gZ = (int32_t)({grid[2]});
+    uint32_t blockNum = (uint32_t)(gX * gY * gZ);
+    if (blockNum == 0) return ACL_SUCCESS;
+    void* ffts_addr = nullptr;
+    uint32_t ffts_len = 0;
+    if (rtGetC2cCtrlAddr(reinterpret_cast<uint64_t*>(&ffts_addr), &ffts_len) != 0) {{
+        return ACL_ERROR_INTERNAL_ERROR;
+    }}
+    void* ws_ptr = nullptr;
+    if ({ws_per_block}ULL > 0) {{
+        thread_local void* tl_ws = nullptr;
+        thread_local uint64_t tl_cap = 0;
+        uint64_t needed = {ws_per_block}ULL * blockNum;
+        if (needed > tl_cap) {{
+            if (tl_ws) aclrtFree(tl_ws);
+            aclrtMalloc(&tl_ws, needed, ACL_MEM_MALLOC_HUGE_FIRST);
+            tl_cap = needed;
+        }}
+        ws_ptr = tl_ws;
+    }}
+    struct __attribute__((packed)) Args {{
+        void* ffts_addr __attribute__((aligned(8)));
+        void* syncBlockLock __attribute__((aligned(8)));
+        void* workspace_addr __attribute__((aligned(8)));
+{args_fields}
+        int32_t gridX __attribute__((aligned(4)));
+        int32_t gridY __attribute__((aligned(4)));
+        int32_t gridZ __attribute__((aligned(4)));
+    }} args = {{ffts_addr, nullptr, ws_ptr, {args_init_prefix}gX, gY, gZ}};
+    rtError_t rc = rtKernelLaunch(&{func_name}_stub, blockNum, &args, sizeof(args),
+                                  nullptr, static_cast<rtStream_t>(stream));
+    return rc == 0 ? ACL_SUCCESS : ACL_ERROR_INTERNAL_ERROR;
+}}
+"""
+        h_file = out_path.with_suffix(f".{sig_hash}_v{sig_index}.h")
+        c_file = out_path.with_suffix(f".{sig_hash}_v{sig_index}.cpp")
+        h_file.write_text(h_text, encoding="utf-8")
+        c_file.write_text(c_text, encoding="utf-8")
+        h_files.append(h_file)
+        c_files.append(c_file)
+        func_names.append(func_name)
+        variant_decls.append(f"aclError {func_name}(aclrtStream stream, {sig_c});")
+
+        conditions = [f"({kernel.arg_names[i]} == 1)" for i in equal_to_1]
+        conditions.extend(
+            f"(((uintptr_t)({kernel.arg_names[i]}) & 15u) == 0u)"
+            for i in divisible_by_16
+        )
+        if conditions:
+            variant_branches.append(
+                f"    if ({' && '.join(conditions)}) {{\n"
+                f"        return {func_name}(stream, {call_args});\n"
+                f"    }}"
+            )
+        else:
+            variant_branches.append(f"    return {func_name}(stream, {call_args});")
+
+    conditional_branches = [b for b in variant_branches if b.lstrip().startswith("if ")]
+    fallback_branches = [b for b in variant_branches if not b.lstrip().startswith("if ")]
+    dispatch_body = "\n".join(conditional_branches + fallback_branches)
+    decls_text = "\n".join(variant_decls)
+
+    linked_h = linked_path.with_suffix(".h")
+    linked_c = linked_path.with_suffix(".cpp")
+    linked_h.write_text(
+        f"#include <acl/acl.h>\n#include <stdint.h>\n"
+        f"#ifdef __cplusplus\nextern \"C\" {{\n#endif\n"
+        f"aclError {kernel_name}_default(aclrtStream stream, {full_sig_c});\n"
+        f"#ifdef __cplusplus\n}}\n#endif\n",
+        encoding="utf-8",
+    )
+    linked_c.write_text(
+        f"#include <acl/acl.h>\n#include <stdint.h>\n"
+        f"#ifdef __cplusplus\nextern \"C\" {{\n#endif\n"
+        f"{decls_text}\n"
+        f"aclError {kernel_name}_default(aclrtStream stream, {full_sig_c}) {{\n"
+        f"{dispatch_body}\n"
+        f"}}\n"
+        f"#ifdef __cplusplus\n}}\n#endif\n",
+        encoding="utf-8",
+    )
+    return tuple(h_files), tuple(c_files), tuple(func_names)
+
+
+def _triton_context_guard_source_ascend(kernel_names: tuple[str, ...]) -> str:
+    declarations = "\n".join(
+        f'extern "C" void load_{name}(void);' for name in kernel_names
+    )
+    loads = "\n".join(f"        load_{name}();" for name in kernel_names)
+    return (
+        "#include <acl/acl.h>\n"
+        "#include <mutex>\n"
+        f"{declarations}\n"
+        'extern "C" int ninetoothed_triton_enter(void) {\n'
+        "    static std::once_flag loaded;\n"
+        "    std::call_once(loaded, []() {\n"
+        f"{loads}\n"
+        "    });\n"
+        "    return 0;\n"
+        "}\n"
+        'extern "C" void ninetoothed_triton_leave(void) {}\n'
+    )
+
+
 def _compile_metax_aot_sources(
     source: Path,
     kernel_name: str,
@@ -1364,6 +1780,56 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
             _write_cpp_sources(compilation, sources, linked, context_guard, library)
         return
 
+    if _is_ascend_triton_backend():
+        with tempfile.TemporaryDirectory(dir=library.parent) as temporary_dir:
+            temporary = Path(temporary_dir)
+            compiled = temporary / "compiled"
+            linked = temporary / "linked"
+            headers, sources, kernel_names = _compile_ascend_aot_sources(
+                source,
+                kernel_name,
+                signatures,
+                grid,
+                num_warps,
+                num_stages,
+                compiled,
+                linked,
+            )
+            context_guard = temporary / "ninetoothed_triton_context_guard.cpp"
+            context_guard.write_text(
+                _triton_context_guard_source_ascend(kernel_names),
+                encoding="utf-8",
+            )
+            ascend_home = os.environ.get(
+                "ASCEND_HOME_PATH",
+                os.environ.get("ASCEND_TOOLKIT_HOME", "/usr/local/Ascend/ascend-toolkit/latest"),
+            )
+            output = temporary / library.name
+            subprocess.run(
+                [
+                    "g++",
+                    "-shared",
+                    "-std=c++17",
+                    "-fPIC",
+                    "-pthread",
+                    "-O3",
+                    f"-I{ascend_home}/include",
+                    *(str(path) for path in sources),
+                    str(linked.with_suffix(".cpp")),
+                    str(context_guard),
+                    f"-L{ascend_home}/lib64",
+                    f"-Wl,-rpath,{ascend_home}/lib64",
+                    "-lascendcl",
+                    "-lruntime",
+                    "-o",
+                    str(output),
+                ],
+                check=True,
+            )
+            os.replace(output, library)
+            _write_cpp_sources(compilation, sources, linked, context_guard, library)
+        return
+
     with tempfile.TemporaryDirectory(dir=library.parent) as temporary_dir:
         temporary = Path(temporary_dir)
         compiled = temporary / "compiled"
@@ -1450,15 +1916,21 @@ def _write_cpp_sources(compilation, sources, linked, context_guard, library):
     name = compilation.artifact.kernel_name
     enter = f"{name}_triton_enter"
     leave = f"{name}_triton_leave"
-    header_inc = "<mcr/mc_runtime.h>" if _is_metax_triton_backend() else "<cuda.h>"
-    files = {
-        f"{name}.triton.{path.stem}.cpp": (
-            f'#include <cstdlib>\n#include {header_inc}\nextern "C" {{\n'
-            + path.read_text(encoding="utf-8")
-            + "\n}\n"
-        )
-        for path in (*sources, linked.with_suffix(".c"))
-    }
+    if _is_ascend_triton_backend():
+        files = {
+            f"{name}.triton.{path.stem}.cpp": path.read_text(encoding="utf-8")
+            for path in (*sources, linked.with_suffix(".cpp"))
+        }
+    else:
+        header_inc = "<mcr/mc_runtime.h>" if _is_metax_triton_backend() else "<cuda.h>"
+        files = {
+            f"{name}.triton.{path.stem}.cpp": (
+                f'#include <cstdlib>\n#include {header_inc}\nextern "C" {{\n'
+                + path.read_text(encoding="utf-8")
+                + "\n}\n"
+            )
+            for path in (*sources, linked.with_suffix(".c"))
+        }
     guard = context_guard.read_text(encoding="utf-8")
     guard = guard.replace("ninetoothed_triton_enter", enter)
     guard = guard.replace("ninetoothed_triton_leave", leave)

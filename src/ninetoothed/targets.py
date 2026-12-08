@@ -783,6 +783,17 @@ def target_device_types(value: Any) -> tuple[str, ...]:
     return device_types or ("cuda",)
 
 
+def _triton_active_device_types(base: tuple[str, ...]) -> tuple[str, ...]:
+    try:
+        from triton.runtime.driver import driver
+
+        if getattr(driver.active.get_current_target(), "backend", None) == "npu":
+            return tuple(dict.fromkeys((*base, "npu")))
+    except Exception:
+        pass
+    return base
+
+
 def runtime_device_types(value: Any) -> tuple[str, ...]:
     """Use profile device aliases only for the portable Triton JIT path."""
     context = getattr(value, "target", None)
@@ -793,7 +804,11 @@ def runtime_device_types(value: Any) -> tuple[str, ...]:
 
         if context.backend == Target.BANGC:
             return ("mlu",)
-        return context.device_types if context.backend == Target.TRITON else ("cuda",)
+        return (
+            _triton_active_device_types(context.device_types)
+            if context.backend == Target.TRITON
+            else ("cuda",)
+        )
 
     artifact = getattr(value, "artifact", value)
     backend = getattr(getattr(artifact, "backend", None), "value", None)
@@ -803,7 +818,11 @@ def runtime_device_types(value: Any) -> tuple[str, ...]:
 
     if backend == Target.BANGC.value:
         return ("mlu",)
-    return target_device_types(value) if backend == Target.TRITON.value else ("cuda",)
+    return (
+        _triton_active_device_types(target_device_types(value))
+        if backend == Target.TRITON.value
+        else ("cuda",)
+    )
 
 
 def validate_artifact_materialization(value: Any, *, mode: str) -> None:

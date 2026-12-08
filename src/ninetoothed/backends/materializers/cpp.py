@@ -97,20 +97,22 @@ def _scalar_type(dtype):
 
 
 def _triton_driver_backend():
-    """Return 'maca' when running on MetaX Triton, else 'cuda'."""
+    """Return 'maca' on MetaX Triton, 'npu' on Ascend Triton, else 'cuda'."""
     try:
         from triton.runtime.driver import driver
 
         target = driver.active.get_current_target()
-        if getattr(target, "backend", None) == "maca":
-            return "maca"
+        backend = getattr(target, "backend", None)
+        if backend in ("maca", "npu"):
+            return backend
     except Exception:
         pass
     return "cuda"
 
 
 def _driver_tokens():
-    if _triton_driver_backend() == "maca":
+    backend = _triton_driver_backend()
+    if backend == "maca":
         return {
             "header": "<mcr/mc_runtime.h>",
             "stream": "mcStream_t",
@@ -118,6 +120,15 @@ def _driver_tokens():
             "result": "mcError_t",
             "success": "mcSuccess",
             "invalid": "mcErrorInvalidValue",
+        }
+    if backend == "npu":
+        return {
+            "header": "<acl/acl.h>",
+            "stream": "aclrtStream",
+            "devptr": "void*",
+            "result": "aclError",
+            "success": "ACL_SUCCESS",
+            "invalid": "ACL_ERROR_INVALID_PARAM",
         }
     return {
         "header": "<cuda.h>",

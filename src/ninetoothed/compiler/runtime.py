@@ -1111,7 +1111,7 @@ def _runtime_wrapper(
     *,
     low_level: bool = True,
     specs=(),
-    device_types=("cuda",),
+    device_types=("cuda", "npu"),
     binding_overrides=None,
     prepare_invocation=None,
     validate_bindings=None,
@@ -1272,7 +1272,7 @@ def _public_values(
     kwargs,
     *,
     specs=(),
-    device_types=("cuda",),
+    device_types=("cuda", "npu"),
 ) -> dict[str, Any]:
     if len(args) > len(abi.public_args):
         raise TypeError(f"Expected at most {len(abi.public_args)} arguments.")
@@ -1426,7 +1426,7 @@ def _filter_runtime_kwargs(abi: LaunchABI, kwargs) -> dict[str, Any]:
 
 
 def _validate_runtime_values(
-    values, specs, *, device_types=("cuda",), memory_sources=()
+    values, specs, *, device_types=("cuda", "npu"), memory_sources=()
 ) -> None:
     expected_device = None
     device_types = tuple(
