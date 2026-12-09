@@ -1405,8 +1405,12 @@ def _compile_metax_aot_sources(
     import importlib.util
     import triton
     from triton.backends.metax.driver import ty_to_cpp
-    from triton.compiler.code_generator import kernel_suffix
+    try:
+        from triton.compiler.code_generator import kernel_suffix
+    except ImportError:
+        kernel_suffix = None
     from triton.runtime.driver import driver
+    has_attrs_descriptor = hasattr(triton.compiler, "AttrsDescriptor")
 
     warp_size = int(getattr(driver.active.get_current_target(), "warp_size", 64))
     spec = importlib.util.spec_from_file_location(source.stem, source)
@@ -1455,15 +1459,36 @@ def _compile_metax_aot_sources(
 
         divisible_by_16 = [i for i, h in hints.items() if h == 16]
         equal_to_1 = [i for i, h in hints.items() if h == 1]
-        attrs = triton.compiler.AttrsDescriptor(
-            divisible_by_16=divisible_by_16, equal_to_1=equal_to_1
-        )
-        for i in equal_to_1:
-            constants[i] = 1
-
-        src = triton.compiler.ASTSource(
-            fn=kernel, constants=constants, signature=signature, attrs=attrs
-        )
+        if has_attrs_descriptor:
+            attrs = triton.compiler.AttrsDescriptor(
+                divisible_by_16=divisible_by_16, equal_to_1=equal_to_1
+            )
+            for i in equal_to_1:
+                constants[i] = 1
+            src = triton.compiler.ASTSource(
+                fn=kernel, constants=constants, signature=signature, attrs=attrs
+            )
+            suffix = (
+                kernel_suffix(signature.values(), attrs)
+                if kernel_suffix is not None
+                else f"v{sig_index}"
+            )
+        else:
+            named_sig = {}
+            for i in range(len(sig_tokens)):
+                arg_name = kernel.arg_names[i]
+                if i in constants or i in equal_to_1:
+                    named_sig[arg_name] = "constexpr"
+                else:
+                    named_sig[arg_name] = signature[i]
+            named_const = {(i,): v for i, v in constants.items()}
+            for i in equal_to_1:
+                named_const[(i,)] = 1
+            attrs_36 = {(i,): [["tt.divisibility", 16]] for i in divisible_by_16}
+            src = triton.compiler.ASTSource(
+                fn=kernel, signature=named_sig, constexprs=named_const, attrs=attrs_36
+            )
+            suffix = f"v{sig_index}"
         ccinfo = triton.compile(
             src, options={"num_warps": num_warps, "num_stages": num_stages}
         )
@@ -1475,9 +1500,11 @@ def _compile_metax_aot_sources(
                 arg_names.append(kernel.arg_names[i])
                 arg_types.append(signature[i])
 
-        suffix = kernel_suffix(signature.values(), attrs)
         func_name = "_".join([kernel_name, sig_hash, suffix])
         triton_kernel_name = getattr(ccinfo.metadata, "name", kernel_name)
+        needs_scratch_args = (not has_attrs_descriptor) or hasattr(
+            ccinfo.metadata, "global_scratch_size"
+        )
         bin_bytes = ccinfo.asm["mcfatbin"]
         hex_str = binascii.hexlify(bin_bytes).decode("ascii")
         bin_data = ", ".join(f"0x{hex_str[i:i+2]}" for i in range(0, len(hex_str), 2))
@@ -1490,7 +1517,17 @@ def _compile_metax_aot_sources(
                 f"{ty_to_cpp(signature[i])} {kernel.arg_names[i]}"
                 for i in signature.keys()
             )
-        arg_ptrs = ", ".join(f"&{name}" for name in arg_names)
+        arg_ptr_items = [f"&{name}" for name in arg_names]
+        if needs_scratch_args:
+            scratch_decl = (
+                "    mcDeviceptr_t _nt_global_scratch = 0;\n"
+                "    mcDeviceptr_t _nt_profile_scratch = 0;\n"
+            )
+            arg_ptr_items.extend(["&_nt_global_scratch", "&_nt_profile_scratch"])
+        else:
+            scratch_decl = ""
+        arg_ptrs = ", ".join(arg_ptr_items)
+        args_len = max(1, len(arg_ptr_items))
         call_args = ", ".join(arg_names)
         shared = int(ccinfo.metadata.shared)
         block_x = int(num_warps) * warp_size
@@ -1552,7 +1589,7 @@ mcError_t {func_name}(mcStream_t stream, {sig_c}) {{
     unsigned int gX = (unsigned int)({grid[0]});
     unsigned int gY = (unsigned int)({grid[1]});
     unsigned int gZ = (unsigned int)({grid[2]});
-    void *args[{max(1, len(arg_names))}] = {{ {arg_ptrs if arg_ptrs else "NULL"} }};
+{scratch_decl}    void *args[{args_len}] = {{ {arg_ptrs if arg_ptrs else "NULL"} }};
     if (gX * gY * gZ > 0) {{
         return mcModuleLaunchKernel({func_name}_func, gX, gY, gZ, {block_x}, 1, 1, {shared}, stream, args, NULL);
     }}
