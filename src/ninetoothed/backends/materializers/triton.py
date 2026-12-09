@@ -984,6 +984,16 @@ def _is_ascend_triton_backend() -> bool:
         return False
 
 
+def _is_cuda_triton_backend() -> bool:
+    try:
+        from triton.runtime.driver import driver
+
+        target = driver.active.get_current_target()
+        return getattr(target, "backend", None) == "cuda"
+    except Exception:
+        return False
+
+
 def _ascend_ty_to_cpp(ty: str) -> tuple[str, int]:
     """Map Triton type string to (C++ type, alignment in packed Args struct)."""
     if ty.startswith("*"):
@@ -1137,6 +1147,303 @@ def build_ascend_aot_module(
         f"}}\n\n"
         f"}}  // namespace\n\n"
         f"{workspace_fn_code.format(ws_cases=chr(10).join(ws_cases))}\n\n"
+        f"{launch_fn_code.format(dispatch_cases=chr(10).join(dispatch_cases))}\n"
+    )
+    cpp_path.write_text(cpp_src, encoding="utf-8")
+    return header_path, cpp_path
+
+
+def compile_gpu_triton_variant(
+    fn,
+    *,
+    signature: dict,
+    constants: dict,
+    divisible_by_16: tuple[str, ...] | list[str] = (),
+    equal_to_1: tuple[str, ...] | list[str] = (),
+    num_warps: int = 4,
+    num_stages: int = 2,
+) -> dict:
+    """Compile one Triton kernel variant to MetaX mcfatbin or CUDA cubin."""
+    import triton
+    from triton.runtime.driver import driver
+
+    backend = (
+        "metax"
+        if _is_metax_triton_backend()
+        else ("cuda" if _is_cuda_triton_backend() else None)
+    )
+    if backend is None:
+        raise RuntimeError("No active MetaX or CUDA Triton backend found")
+
+    div16_names = set(divisible_by_16)
+    eq1_names = set(equal_to_1)
+    div16_indices = [
+        i for i, name in enumerate(fn.arg_names) if name in div16_names
+    ]
+    eq1_indices = [
+        i for i, name in enumerate(fn.arg_names) if name in eq1_names
+    ]
+
+    has_attrs_descriptor = hasattr(triton.compiler, "AttrsDescriptor")
+    if has_attrs_descriptor:
+        idx_sig = {}
+        idx_const = {}
+        for i, name in enumerate(fn.arg_names):
+            if name in constants:
+                idx_const[i] = constants[name]
+            elif name in eq1_names:
+                idx_const[i] = 1
+            else:
+                idx_sig[i] = signature[name]
+        attrs = triton.compiler.AttrsDescriptor(
+            divisible_by_16=div16_indices, equal_to_1=eq1_indices
+        )
+        src = triton.compiler.ASTSource(
+            fn=fn, signature=idx_sig, constants=idx_const, attrs=attrs
+        )
+    else:
+        named_sig = {}
+        idx_const = {}
+        for i, name in enumerate(fn.arg_names):
+            if name in constants:
+                named_sig[name] = "constexpr"
+                idx_const[(i,)] = constants[name]
+            elif name in eq1_names:
+                named_sig[name] = "constexpr"
+                idx_const[(i,)] = 1
+            else:
+                named_sig[name] = signature[name]
+        attrs_36 = {(i,): [["tt.divisibility", 16]] for i in div16_indices}
+        src = triton.compiler.ASTSource(
+            fn=fn, signature=named_sig, constexprs=idx_const, attrs=attrs_36
+        )
+
+    cc = triton.compile(
+        src, options={"num_warps": int(num_warps), "num_stages": int(num_stages)}
+    )
+    asm_key = "mcfatbin" if backend == "metax" else "cubin"
+    target = driver.active.get_current_target()
+    warp_size = int(getattr(target, "warp_size", 64 if backend == "metax" else 32))
+    return {
+        "backend": backend,
+        "binary": cc.asm[asm_key],
+        "kernel_name": getattr(cc.metadata, "name", fn.__name__),
+        "shared": int(getattr(cc.metadata, "shared", 0) or 0),
+        "block_x": int(num_warps) * warp_size,
+        "needs_scratch": (not has_attrs_descriptor)
+        or hasattr(cc.metadata, "global_scratch_size"),
+    }
+
+
+def build_gpu_aot_module(
+    *,
+    output_dir: str | Path,
+    op_name: str,
+    header_code: str,
+    stub_cpp_code: str,
+    kernel_fn=None,
+    variants: list[dict],
+    extra_cpp_preamble: str = "",
+    launch_fn_code: str,
+    scratch_bytes: int = 0,
+) -> tuple[Path, Path]:
+    """Emit AOT MetaX (mcfatbin) or NVIDIA (cubin) C++ header/source for a NineToothed op.
+
+    Each entry in `variants` must provide:
+      - `signature`: dict of param_name -> Triton type string
+      - `constants`: dict of constexpr_name -> value
+      - `dispatch_cond`: C++ boolean expression selecting this variant
+      - optional `kernel_fn` (defaults to module-level `kernel_fn`)
+      - optional `dispatch_var` (defaults to `"variant_idx"`)
+      - optional `divisible_by_16`, `equal_to_1`, `num_warps` (default 4), `num_stages` (default 2)
+    """
+    out_dir = Path(output_dir) / op_name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    header_path = out_dir / f"infini_ops_ninetoothed_{op_name}.h"
+    cpp_path = out_dir / f"infini_ops_ninetoothed_{op_name}.cpp"
+    header_path.write_text(header_code, encoding="utf-8")
+
+    backend = (
+        "metax"
+        if _is_metax_triton_backend()
+        else ("cuda" if _is_cuda_triton_backend() else None)
+    )
+    if backend is None:
+        cpp_path.write_text(stub_cpp_code, encoding="utf-8")
+        return header_path, cpp_path
+
+    bin_decls = []
+    bin_ptrs = []
+    kernel_names = []
+    shared_sizes = []
+    block_xs = []
+    needs_scratch_flags = []
+    dispatch_cases = []
+
+    for idx, var in enumerate(variants):
+        v_fn = var.get("kernel_fn", kernel_fn)
+        assert v_fn is not None, "Each variant must specify kernel_fn or pass module kernel_fn"
+        compiled = compile_gpu_triton_variant(
+            v_fn,
+            signature=var["signature"],
+            constants=var["constants"],
+            divisible_by_16=var.get("divisible_by_16", ()),
+            equal_to_1=var.get("equal_to_1", ()),
+            num_warps=var.get("num_warps", 4),
+            num_stages=var.get("num_stages", 2),
+        )
+        bin_bytes = compiled["binary"]
+        bin_decls.append(
+            f"static const unsigned char kBin_{idx}[] = {{\n"
+            f"{_format_ascend_c_bytes(bin_bytes)}\n}};\n"
+        )
+        bin_ptrs.append(f"kBin_{idx}")
+        kernel_names.append(f'"{compiled["kernel_name"]}"')
+        shared_sizes.append(str(compiled["shared"]))
+        block_xs.append(str(compiled["block_x"]))
+        needs_scratch_flags.append("true" if compiled["needs_scratch"] else "false")
+        dvar = var.get("dispatch_var", "variant_idx")
+        dispatch_cases.append(f'  if ({var["dispatch_cond"]}) {dvar} = {idx};')
+
+    n_var = len(variants)
+    nulls = ", ".join(["nullptr"] * n_var)
+    scratch_bytes = int(scratch_bytes)
+    if backend == "metax":
+        runtime_inc = "#include <mcr/mc_runtime.h>"
+        scratch_alloc = (
+            f"    if ({scratch_bytes}ULL > 0) {{\n"
+            f"      mcMalloc(&kStaticScratch, {scratch_bytes}ULL);\n"
+            f"    }}\n"
+            if scratch_bytes > 0
+            else ""
+        )
+        runtime_body = f"""static mcModule_t kMods[{n_var}] = {{{nulls}}};
+static mcFunction_t kFuncs[{n_var}] = {{{nulls}}};
+static void* kStaticScratch = nullptr;
+static std::once_flag kInitOnce;
+
+static void EnsureLoaded() {{
+  std::call_once(kInitOnce, []() {{
+    MCcontext ctx = nullptr;
+    if (mcCtxGetCurrent(&ctx) == mcSuccess && ctx == nullptr) {{
+      int dev = 0;
+      mcGetDevice(&dev);
+      if (mcDevicePrimaryCtxRetain(&ctx, dev) == mcSuccess) {{
+        mcCtxSetCurrent(ctx);
+      }}
+    }}
+    for (int i = 0; i < {n_var}; ++i) {{
+      if (mcModuleLoadData(&kMods[i], kBins[i]) == mcSuccess) {{
+        mcModuleGetFunction(&kFuncs[i], kMods[i], kKernelNames[i]);
+      }}
+    }}
+{scratch_alloc}  }});
+}}
+
+static void* GetStaticScratch() {{
+  EnsureLoaded();
+  return kStaticScratch;
+}}
+
+static int LaunchVariant(int idx, void* stream,
+                         uint32_t gx, uint32_t gy, uint32_t gz,
+                         void** user_args, size_t num_user_args) {{
+  EnsureLoaded();
+  if (idx < 0 || idx >= {n_var} || kFuncs[idx] == nullptr) return -1;
+  if (gx == 0 || gy == 0 || gz == 0) return 0;
+  if (num_user_args > 60) return -2;
+  void* full_args[64];
+  for (size_t i = 0; i < num_user_args; ++i) full_args[i] = user_args[i];
+  mcDeviceptr_t g_scratch = 0;
+  mcDeviceptr_t p_scratch = 0;
+  if (kNeedsScratch[idx]) {{
+    full_args[num_user_args] = &g_scratch;
+    full_args[num_user_args + 1] = &p_scratch;
+  }}
+  mcError_t err = mcModuleLaunchKernel(
+      kFuncs[idx], gx, gy, gz, kBlockX[idx], 1, 1, kShared[idx],
+      static_cast<mcStream_t>(stream), full_args, nullptr);
+  return err == mcSuccess ? 0 : static_cast<int>(err);
+}}"""
+    else:
+        runtime_inc = "#include <cuda.h>"
+        scratch_alloc = (
+            f"    if ({scratch_bytes}ULL > 0) {{\n"
+            f"      CUdeviceptr p = 0;\n"
+            f"      if (cuMemAlloc(&p, {scratch_bytes}ULL) == CUDA_SUCCESS) {{\n"
+            f"        kStaticScratch = reinterpret_cast<void*>(p);\n"
+            f"      }}\n"
+            f"    }}\n"
+            if scratch_bytes > 0
+            else ""
+        )
+        runtime_body = f"""static CUmodule kMods[{n_var}] = {{{nulls}}};
+static CUfunction kFuncs[{n_var}] = {{{nulls}}};
+static void* kStaticScratch = nullptr;
+static std::once_flag kInitOnce;
+
+static void EnsureLoaded() {{
+  std::call_once(kInitOnce, []() {{
+    CUcontext ctx = nullptr;
+    if (cuCtxGetCurrent(&ctx) == CUDA_SUCCESS && ctx == nullptr) {{
+      if (cuDevicePrimaryCtxRetain(&ctx, 0) == CUDA_SUCCESS) {{
+        cuCtxSetCurrent(ctx);
+      }}
+    }}
+    for (int i = 0; i < {n_var}; ++i) {{
+      if (cuModuleLoadData(&kMods[i], kBins[i]) == CUDA_SUCCESS) {{
+        if (cuModuleGetFunction(&kFuncs[i], kMods[i], kKernelNames[i]) ==
+                CUDA_SUCCESS &&
+            kShared[i] > 49152U) {{
+          cuFuncSetAttribute(
+              kFuncs[i], CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+              static_cast<int>(kShared[i]));
+        }}
+      }}
+    }}
+{scratch_alloc}  }});
+}}
+
+static void* GetStaticScratch() {{
+  EnsureLoaded();
+  return kStaticScratch;
+}}
+
+static int LaunchVariant(int idx, void* stream,
+                         uint32_t gx, uint32_t gy, uint32_t gz,
+                         void** user_args, size_t num_user_args) {{
+  EnsureLoaded();
+  if (idx < 0 || idx >= {n_var} || kFuncs[idx] == nullptr) return -1;
+  if (gx == 0 || gy == 0 || gz == 0) return 0;
+  if (num_user_args > 60) return -2;
+  void* full_args[64];
+  for (size_t i = 0; i < num_user_args; ++i) full_args[i] = user_args[i];
+  CUdeviceptr g_scratch = 0;
+  CUdeviceptr p_scratch = 0;
+  if (kNeedsScratch[idx]) {{
+    full_args[num_user_args] = &g_scratch;
+    full_args[num_user_args + 1] = &p_scratch;
+  }}
+  CUresult err = cuLaunchKernel(
+      kFuncs[idx], gx, gy, gz, kBlockX[idx], 1, 1, kShared[idx],
+      static_cast<CUstream>(stream), full_args, nullptr);
+  return err == CUDA_SUCCESS ? 0 : static_cast<int>(err);
+}}"""
+
+    cpp_src = (
+        f'#include "{op_name}/infini_ops_ninetoothed_{op_name}.h"\n\n'
+        f"#include <cstddef>\n#include <cstdint>\n#include <mutex>\n"
+        f"{runtime_inc}\n\n"
+        f"{extra_cpp_preamble}\n"
+        f"namespace {{\n\n"
+        f'{"".join(bin_decls)}\n'
+        f"static const unsigned char* const kBins[{n_var}] = {{{', '.join(bin_ptrs)}}};\n"
+        f"static const char* const kKernelNames[{n_var}] = {{{', '.join(kernel_names)}}};\n"
+        f"static constexpr uint32_t kShared[{n_var}] = {{{', '.join(shared_sizes)}}};\n"
+        f"static constexpr uint32_t kBlockX[{n_var}] = {{{', '.join(block_xs)}}};\n"
+        f"static constexpr bool kNeedsScratch[{n_var}] = {{{', '.join(needs_scratch_flags)}}};\n\n"
+        f"{runtime_body}\n\n"
+        f"}}  // namespace\n\n"
         f"{launch_fn_code.format(dispatch_cases=chr(10).join(dispatch_cases))}\n"
     )
     cpp_path.write_text(cpp_src, encoding="utf-8")
