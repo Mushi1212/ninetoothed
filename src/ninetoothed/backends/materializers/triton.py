@@ -1245,7 +1245,6 @@ def build_gpu_aot_module(
     variants: list[dict],
     extra_cpp_preamble: str = "",
     launch_fn_code: str,
-    scratch_bytes: int = 0,
 ) -> tuple[Path, Path]:
     """Emit AOT MetaX (mcfatbin) or NVIDIA (cubin) C++ header/source for a NineToothed op.
 
@@ -1307,19 +1306,10 @@ def build_gpu_aot_module(
 
     n_var = len(variants)
     nulls = ", ".join(["nullptr"] * n_var)
-    scratch_bytes = int(scratch_bytes)
     if backend == "metax":
         runtime_inc = "#include <mcr/mc_runtime.h>"
-        scratch_alloc = (
-            f"    if ({scratch_bytes}ULL > 0) {{\n"
-            f"      mcMalloc(&kStaticScratch, {scratch_bytes}ULL);\n"
-            f"    }}\n"
-            if scratch_bytes > 0
-            else ""
-        )
         runtime_body = f"""static mcModule_t kMods[{n_var}] = {{{nulls}}};
 static mcFunction_t kFuncs[{n_var}] = {{{nulls}}};
-static void* kStaticScratch = nullptr;
 static std::once_flag kInitOnce;
 
 static void EnsureLoaded() {{
@@ -1337,12 +1327,7 @@ static void EnsureLoaded() {{
         mcModuleGetFunction(&kFuncs[i], kMods[i], kKernelNames[i]);
       }}
     }}
-{scratch_alloc}  }});
-}}
-
-static void* GetStaticScratch() {{
-  EnsureLoaded();
-  return kStaticScratch;
+  }});
 }}
 
 static int LaunchVariant(int idx, void* stream,
@@ -1367,19 +1352,8 @@ static int LaunchVariant(int idx, void* stream,
 }}"""
     else:
         runtime_inc = "#include <cuda.h>"
-        scratch_alloc = (
-            f"    if ({scratch_bytes}ULL > 0) {{\n"
-            f"      CUdeviceptr p = 0;\n"
-            f"      if (cuMemAlloc(&p, {scratch_bytes}ULL) == CUDA_SUCCESS) {{\n"
-            f"        kStaticScratch = reinterpret_cast<void*>(p);\n"
-            f"      }}\n"
-            f"    }}\n"
-            if scratch_bytes > 0
-            else ""
-        )
         runtime_body = f"""static CUmodule kMods[{n_var}] = {{{nulls}}};
 static CUfunction kFuncs[{n_var}] = {{{nulls}}};
-static void* kStaticScratch = nullptr;
 static std::once_flag kInitOnce;
 
 static void EnsureLoaded() {{
@@ -1401,12 +1375,7 @@ static void EnsureLoaded() {{
         }}
       }}
     }}
-{scratch_alloc}  }});
-}}
-
-static void* GetStaticScratch() {{
-  EnsureLoaded();
-  return kStaticScratch;
+  }});
 }}
 
 static int LaunchVariant(int idx, void* stream,
