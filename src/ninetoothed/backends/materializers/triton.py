@@ -984,11 +984,24 @@ def _is_ascend_triton_backend() -> bool:
         return False
 
 
+def _resolve_gpu_triton_target():
+    env_spec = os.environ.get("NINETOOTHED_TRITON_TARGET", "").strip()
+    if env_spec:
+        from triton.backends.compiler import GPUTarget
+
+        parts = env_spec.split(":")
+        backend = parts[0]
+        arch = int(parts[1]) if parts[1].isdigit() else parts[1]
+        warp_size = int(parts[2]) if len(parts) > 2 else (64 if backend == "metax" else 32)
+        return GPUTarget(backend, arch, warp_size)
+    from triton.runtime.driver import driver
+
+    return driver.active.get_current_target()
+
+
 def _is_cuda_triton_backend() -> bool:
     try:
-        from triton.runtime.driver import driver
-
-        target = driver.active.get_current_target()
+        target = _resolve_gpu_triton_target()
         return getattr(target, "backend", None) == "cuda"
     except Exception:
         return False
@@ -1184,7 +1197,10 @@ def compile_gpu_triton_variant(
         i for i, name in enumerate(fn.arg_names) if name in eq1_names
     ]
 
+    import inspect as _inspect
+
     has_attrs_descriptor = hasattr(triton.compiler, "AttrsDescriptor")
+    ast_params = _inspect.signature(triton.compiler.ASTSource.__init__).parameters
     if has_attrs_descriptor:
         idx_sig = {}
         idx_const = {}
@@ -1201,7 +1217,7 @@ def compile_gpu_triton_variant(
         src = triton.compiler.ASTSource(
             fn=fn, signature=idx_sig, constants=idx_const, attrs=attrs
         )
-    else:
+    elif "constexprs" in ast_params:
         named_sig = {}
         idx_const = {}
         for i, name in enumerate(fn.arg_names):
@@ -1217,12 +1233,32 @@ def compile_gpu_triton_variant(
         src = triton.compiler.ASTSource(
             fn=fn, signature=named_sig, constexprs=idx_const, attrs=attrs_36
         )
+    else:
+        named_sig = {}
+        named_const = {}
+        for i, name in enumerate(fn.arg_names):
+            if name in constants:
+                named_sig[name] = "constexpr"
+                named_const[name] = constants[name]
+            elif name in eq1_names:
+                named_sig[name] = "constexpr"
+                named_const[name] = 1
+            else:
+                named_sig[name] = signature[name]
+        from triton.backends.compiler import AttrsDescriptor as _BackendAttrs
 
+        attrs_32 = _BackendAttrs.from_dict(
+            {"arg_properties": {"tt.divisibility": div16_indices, "tt.equal_to": eq1_indices}, "cls": "AttrsDescriptor"}
+        )
+        src = triton.compiler.ASTSource(
+            fn=fn, signature=named_sig, constants=named_const, attrs=attrs_32
+        )
+
+    target = _resolve_gpu_triton_target()
     cc = triton.compile(
-        src, options={"num_warps": int(num_warps), "num_stages": int(num_stages)}
+        src, target=target, options={"num_warps": int(num_warps), "num_stages": int(num_stages)}
     )
     asm_key = "mcfatbin" if backend == "metax" else "cubin"
-    target = driver.active.get_current_target()
     warp_size = int(getattr(target, "warp_size", 64 if backend == "metax" else 32))
     return {
         "backend": backend,
@@ -1230,7 +1266,7 @@ def compile_gpu_triton_variant(
         "kernel_name": getattr(cc.metadata, "name", fn.__name__),
         "shared": int(getattr(cc.metadata, "shared", 0) or 0),
         "block_x": int(num_warps) * warp_size,
-        "needs_scratch": (not has_attrs_descriptor)
+        "needs_scratch": ("constexprs" in ast_params)
         or hasattr(cc.metadata, "global_scratch_size"),
     }
 
