@@ -1060,9 +1060,14 @@ def _format_ascend_c_bytes(data: bytes) -> str:
 
 def compile_ascend_triton_variant(fn, *, signature: dict, constants: dict) -> dict:
     """Compile one Triton kernel variant to Ascend npubin bytes + runtime metadata."""
-    import triton
+    import inspect, triton
 
-    src = triton.compiler.ASTSource(fn=fn, signature=signature, constants=constants)
+    ast_params = inspect.signature(triton.compiler.ASTSource.__init__).parameters
+    if "constexprs" in ast_params:
+        sig_clean = {k: v for k, v in signature.items() if v != "constexpr"}
+        src = triton.compiler.ASTSource(fn=fn, signature=sig_clean, constexprs=constants)
+    else:
+        src = triton.compiler.ASTSource(fn=fn, signature=signature, constants=constants)
     cc = triton.compile(src)
     md = cc.metadata._asdict() if hasattr(cc.metadata, "_asdict") else dict(vars(cc.metadata))
     return {
