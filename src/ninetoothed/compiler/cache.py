@@ -222,6 +222,9 @@ def _architecture(compilation) -> Mapping[str, Any]:
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
     }
 
+    if backend == "triton" and os.environ.get("NINETOOTHED_TRITON_TARGET"):
+        architecture["triton_target"] = os.environ["NINETOOTHED_TRITON_TARGET"]
+
     if target.get("platform") not in {None, "generic"} or target.get("compute_arch"):
         return architecture
 

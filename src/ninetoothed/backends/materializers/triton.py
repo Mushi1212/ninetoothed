@@ -34,6 +34,8 @@ from ninetoothed.compiler.layout_runtime import (
 from ninetoothed.dtype import normalize_dtype
 from ninetoothed.targets import runtime_device_types
 
+from .gpu_driver import MACA, MUSA, triton_backend
+
 _TRITON_AOT_LAUNCHER_SCHEMA = 2
 _TRITON_MODULE_PATTERN = re.compile(
     r"^CUmodule ([A-Za-z_][A-Za-z0-9_]*)_mod = NULL;$", re.MULTILINE
@@ -963,25 +965,22 @@ def _load_aot_exports(library_path, kernel_name):
     return library, function, enter, leave
 
 
-
-def _is_metax_triton_backend() -> bool:
-    try:
-        from triton.runtime.driver import driver
-
-        target = driver.active.get_current_target()
-        return getattr(target, "backend", None) == "maca"
-    except Exception:
-        return False
+def _gpu_aot_backend():
+    backend = triton_backend()
+    if backend in ("metax", "maca"):
+        return "metax"
+    return backend if backend in ("musa", "cuda") else None
 
 
 def _is_ascend_triton_backend() -> bool:
-    try:
-        from triton.runtime.driver import driver
+    return triton_backend() == "npu"
 
-        target = driver.active.get_current_target()
-        return getattr(target, "backend", None) == "npu"
-    except Exception:
-        return False
+
+def _launch_warps(target, requested):
+    # Keep wave128 schedules within the tested 512-thread launch budget.
+    if target.backend == "musa":
+        return min(requested, 512 // target.warp_size)
+    return requested
 
 
 def _resolve_gpu_triton_target():
@@ -991,20 +990,23 @@ def _resolve_gpu_triton_target():
 
         parts = env_spec.split(":")
         backend = parts[0]
+        if backend == "musa" and (
+            len(parts) != 3
+            or not parts[1]
+            or not parts[2].isdigit()
+            or int(parts[2]) not in (32, 128)
+        ):
+            raise ValueError("MUSA targets require musa:<arch>:<warp_size> (32 or 128)")
         arch = int(parts[1]) if parts[1].isdigit() else parts[1]
-        warp_size = int(parts[2]) if len(parts) > 2 else (64 if backend == "metax" else 32)
+        warp_size = (
+            int(parts[2])
+            if len(parts) > 2
+            else (64 if backend in ("maca", "metax") else 32)
+        )
         return GPUTarget(backend, arch, warp_size)
     from triton.runtime.driver import driver
 
     return driver.active.get_current_target()
-
-
-def _is_cuda_triton_backend() -> bool:
-    try:
-        target = _resolve_gpu_triton_target()
-        return getattr(target, "backend", None) == "cuda"
-    except Exception:
-        return False
 
 
 def _ascend_ty_to_cpp(ty: str) -> tuple[str, int]:
@@ -1060,16 +1062,24 @@ def _format_ascend_c_bytes(data: bytes) -> str:
 
 def compile_ascend_triton_variant(fn, *, signature: dict, constants: dict) -> dict:
     """Compile one Triton kernel variant to Ascend npubin bytes + runtime metadata."""
-    import inspect, triton
+    import inspect
+
+    import triton
 
     ast_params = inspect.signature(triton.compiler.ASTSource.__init__).parameters
     if "constexprs" in ast_params:
         sig_clean = {k: v for k, v in signature.items() if v != "constexpr"}
-        src = triton.compiler.ASTSource(fn=fn, signature=sig_clean, constexprs=constants)
+        src = triton.compiler.ASTSource(
+            fn=fn, signature=sig_clean, constexprs=constants
+        )
     else:
         src = triton.compiler.ASTSource(fn=fn, signature=signature, constants=constants)
     cc = triton.compile(src)
-    md = cc.metadata._asdict() if hasattr(cc.metadata, "_asdict") else dict(vars(cc.metadata))
+    md = (
+        cc.metadata._asdict()
+        if hasattr(cc.metadata, "_asdict")
+        else dict(vars(cc.metadata))
+    )
     return {
         "npubin": cc.asm["npubin"],
         "kernel_name": md["kernel_name"],
@@ -1132,7 +1142,7 @@ def build_ascend_aot_module(
             f"static constexpr uint64_t kWsPerBlock_{idx} = {ws_per_block}ULL;\n"
         )
         reg_entries.append(
-            f'  RegisterVariant({idx}, kBin_{idx}, sizeof(kBin_{idx}), {magic}, '
+            f"  RegisterVariant({idx}, kBin_{idx}, sizeof(kBin_{idx}), {magic}, "
             f'"{kname}", "nt_{op_name}_stub_{idx}", &kStub_{idx});'
         )
         ws_cases.append(f"  if ({cond}) ws_per_block = kWsPerBlock_{idx};")
@@ -1146,7 +1156,7 @@ def build_ascend_aot_module(
         f"{_ASCEND_RT_EXTERN_DECL}\n\n"
         f"{extra_cpp_preamble}\n"
         f"namespace {{\n\n"
-        f'{"".join(bin_decls)}\n'
+        f"{''.join(bin_decls)}\n"
         f"static void* kDevBinHandles[{n_var}] = {{{handles_init}}};\n"
         f"static std::once_flag kInitOnce;\n\n"
         f"static void RegisterVariant(int idx, const unsigned char* data, size_t len,\n"
@@ -1160,7 +1170,7 @@ def build_ascend_aot_module(
         f"}}\n\n"
         f"static void EnsureRegistered() {{\n"
         f"  std::call_once(kInitOnce, []() {{\n"
-        f'{chr(10).join(reg_entries)}\n'
+        f"{chr(10).join(reg_entries)}\n"
         f"  }});\n"
         f"}}\n\n"
         f"}}  // namespace\n\n"
@@ -1181,26 +1191,17 @@ def compile_gpu_triton_variant(
     num_warps: int = 4,
     num_stages: int = 2,
 ) -> dict:
-    """Compile one Triton kernel variant to MetaX mcfatbin or CUDA cubin."""
+    """Compile one Triton kernel variant to MetaX, MUSA or CUDA."""
     import triton
-    from triton.runtime.driver import driver
 
-    backend = (
-        "metax"
-        if _is_metax_triton_backend()
-        else ("cuda" if _is_cuda_triton_backend() else None)
-    )
+    backend = _gpu_aot_backend()
     if backend is None:
-        raise RuntimeError("No active MetaX or CUDA Triton backend found")
+        raise RuntimeError("No active MetaX, MUSA or CUDA Triton backend found")
 
     div16_names = set(divisible_by_16)
     eq1_names = set(equal_to_1)
-    div16_indices = [
-        i for i, name in enumerate(fn.arg_names) if name in div16_names
-    ]
-    eq1_indices = [
-        i for i, name in enumerate(fn.arg_names) if name in eq1_names
-    ]
+    div16_indices = [i for i, name in enumerate(fn.arg_names) if name in div16_names]
+    eq1_indices = [i for i, name in enumerate(fn.arg_names) if name in eq1_names]
 
     import inspect as _inspect
 
@@ -1253,17 +1254,26 @@ def compile_gpu_triton_variant(
         from triton.backends.compiler import AttrsDescriptor as _BackendAttrs
 
         attrs_32 = _BackendAttrs.from_dict(
-            {"arg_properties": {"tt.divisibility": div16_indices, "tt.equal_to": eq1_indices}, "cls": "AttrsDescriptor"}
+            {
+                "arg_properties": {
+                    "tt.divisibility": div16_indices,
+                    "tt.equal_to": eq1_indices,
+                },
+                "cls": "AttrsDescriptor",
+            }
         )
         src = triton.compiler.ASTSource(
             fn=fn, signature=named_sig, constants=named_const, attrs=attrs_32
         )
 
     target = _resolve_gpu_triton_target()
+    num_warps = _launch_warps(target, num_warps)
     cc = triton.compile(
-        src, target=target, options={"num_warps": int(num_warps), "num_stages": int(num_stages)}
+        src,
+        target=target,
+        options={"num_warps": int(num_warps), "num_stages": int(num_stages)},
     )
-    asm_key = "mcfatbin" if backend == "metax" else "cubin"
+    asm_key = {"metax": MACA.binary, "musa": MUSA.binary, "cuda": "cubin"}[backend]
     warp_size = int(getattr(target, "warp_size", 64 if backend == "metax" else 32))
     return {
         "backend": backend,
@@ -1287,7 +1297,7 @@ def build_gpu_aot_module(
     extra_cpp_preamble: str = "",
     launch_fn_code: str,
 ) -> tuple[Path, Path]:
-    """Emit AOT MetaX (mcfatbin) or NVIDIA (cubin) C++ header/source for a NineToothed op.
+    """Emit AOT MetaX, MUSA or NVIDIA C++ header/source for a NineToothed op.
 
     Each entry in `variants` must provide:
       - `signature`: dict of param_name -> Triton type string
@@ -1303,11 +1313,7 @@ def build_gpu_aot_module(
     cpp_path = out_dir / f"infini_ops_ninetoothed_{op_name}.cpp"
     header_path.write_text(header_code, encoding="utf-8")
 
-    backend = (
-        "metax"
-        if _is_metax_triton_backend()
-        else ("cuda" if _is_cuda_triton_backend() else None)
-    )
+    backend = _gpu_aot_backend()
     if backend is None:
         cpp_path.write_text(stub_cpp_code, encoding="utf-8")
         return header_path, cpp_path
@@ -1322,7 +1328,9 @@ def build_gpu_aot_module(
 
     for idx, var in enumerate(variants):
         v_fn = var.get("kernel_fn", kernel_fn)
-        assert v_fn is not None, "Each variant must specify kernel_fn or pass module kernel_fn"
+        assert v_fn is not None, (
+            "Each variant must specify kernel_fn or pass module kernel_fn"
+        )
         compiled = compile_gpu_triton_variant(
             v_fn,
             signature=var["signature"],
@@ -1343,29 +1351,30 @@ def build_gpu_aot_module(
         block_xs.append(str(compiled["block_x"]))
         needs_scratch_flags.append("true" if compiled["needs_scratch"] else "false")
         dvar = var.get("dispatch_var", "variant_idx")
-        dispatch_cases.append(f'  if ({var["dispatch_cond"]}) {dvar} = {idx};')
+        dispatch_cases.append(f"  if ({var['dispatch_cond']}) {dvar} = {idx};")
 
     n_var = len(variants)
     nulls = ", ".join(["nullptr"] * n_var)
-    if backend == "metax":
-        runtime_inc = "#include <mcr/mc_runtime.h>"
-        runtime_body = f"""static mcModule_t kMods[{n_var}] = {{{nulls}}};
-static mcFunction_t kFuncs[{n_var}] = {{{nulls}}};
+    if backend in ("metax", "musa"):
+        drv = MUSA if backend == "musa" else MACA
+        runtime_inc = f"#include {drv.header}"
+        runtime_body = f"""static {drv.module} kMods[{n_var}] = {{{nulls}}};
+static {drv.function} kFuncs[{n_var}] = {{{nulls}}};
 static std::once_flag kInitOnce;
 
 static void EnsureLoaded() {{
   std::call_once(kInitOnce, []() {{
-    MCcontext ctx = nullptr;
-    if (mcCtxGetCurrent(&ctx) == mcSuccess && ctx == nullptr) {{
+    {drv.context} ctx = nullptr;
+    if ({drv.prefix}CtxGetCurrent(&ctx) == {drv.success} && ctx == nullptr) {{
       int dev = 0;
-      mcGetDevice(&dev);
-      if (mcDevicePrimaryCtxRetain(&ctx, dev) == mcSuccess) {{
-        mcCtxSetCurrent(ctx);
+      {drv.get_device};
+      if ({drv.prefix}DevicePrimaryCtxRetain(&ctx, dev) == {drv.success}) {{
+        {drv.prefix}CtxSetCurrent(ctx);
       }}
     }}
     for (int i = 0; i < {n_var}; ++i) {{
-      if (mcModuleLoadData(&kMods[i], kBins[i]) == mcSuccess) {{
-        mcModuleGetFunction(&kFuncs[i], kMods[i], kKernelNames[i]);
+      if ({drv.prefix}ModuleLoadData(&kMods[i], kBins[i]) == {drv.success}) {{
+        {drv.prefix}ModuleGetFunction(&kFuncs[i], kMods[i], kKernelNames[i]);
       }}
     }}
   }});
@@ -1380,16 +1389,16 @@ static int LaunchVariant(int idx, void* stream,
   if (num_user_args > 60) return -2;
   void* full_args[64];
   for (size_t i = 0; i < num_user_args; ++i) full_args[i] = user_args[i];
-  mcDeviceptr_t g_scratch = 0;
-  mcDeviceptr_t p_scratch = 0;
+  {drv.devptr} g_scratch = 0;
+  {drv.devptr} p_scratch = 0;
   if (kNeedsScratch[idx]) {{
     full_args[num_user_args] = &g_scratch;
     full_args[num_user_args + 1] = &p_scratch;
   }}
-  mcError_t err = mcModuleLaunchKernel(
+  {drv.result} err = {drv.launch}(
       kFuncs[idx], gx, gy, gz, kBlockX[idx], 1, 1, kShared[idx],
-      static_cast<mcStream_t>(stream), full_args, nullptr);
-  return err == mcSuccess ? 0 : static_cast<int>(err);
+      static_cast<{drv.stream}>(stream), full_args, nullptr);
+  return err == {drv.success} ? 0 : static_cast<int>(err);
 }}"""
     else:
         runtime_inc = "#include <cuda.h>"
@@ -1446,7 +1455,7 @@ static int LaunchVariant(int idx, void* stream,
         f"{runtime_inc}\n\n"
         f"{extra_cpp_preamble}\n"
         f"namespace {{\n\n"
-        f'{"".join(bin_decls)}\n'
+        f"{''.join(bin_decls)}\n"
         f"static const unsigned char* const kBins[{n_var}] = {{{', '.join(bin_ptrs)}}};\n"
         f"static const char* const kKernelNames[{n_var}] = {{{', '.join(kernel_names)}}};\n"
         f"static constexpr uint32_t kShared[{n_var}] = {{{', '.join(shared_sizes)}}};\n"
@@ -1472,7 +1481,6 @@ def _compile_ascend_aot_sources(
 ) -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[str, ...]]:
     import hashlib
     import importlib.util
-    import triton
 
     spec = importlib.util.spec_from_file_location(source.stem, source)
     mod = importlib.util.module_from_spec(spec)
@@ -1508,7 +1516,9 @@ def _compile_ascend_aot_sources(
         ).hexdigest()[:8]
 
         hints = {
-            i: _parse_const(s.split(":")[1]) for i, s in enumerate(sig_tokens) if ":" in s
+            i: _parse_const(s.split(":")[1])
+            for i, s in enumerate(sig_tokens)
+            if ":" in s
         }
         hints = {k: v for k, v in hints.items() if v is not None}
         constants_idx = {i: _parse_const(s) for i, s in enumerate(sig_tokens)}
@@ -1548,7 +1558,8 @@ def _compile_ascend_aot_sources(
 
         func_name = f"{kernel_name}_{sig_hash}_v{sig_index}"
         sig_c = ", ".join(
-            f"{_ascend_ty_to_cpp(ty)[0]} {name}" for name, ty in zip(arg_names, arg_types)
+            f"{_ascend_ty_to_cpp(ty)[0]} {name}"
+            for name, ty in zip(arg_names, arg_types)
         )
         if sig_index == 0:
             full_sig_c = ", ".join(
@@ -1567,7 +1578,7 @@ def _compile_ascend_aot_sources(
 
         h_text = (
             f"#include <acl/acl.h>\n#include <stdint.h>\n"
-            f"#ifdef __cplusplus\nextern \"C\" {{\n#endif\n"
+            f'#ifdef __cplusplus\nextern "C" {{\n#endif\n'
             f"aclError {func_name}(aclrtStream stream, {sig_c});\n"
             f"void load_{func_name}(void);\n"
             f"void unload_{func_name}(void);\n"
@@ -1661,7 +1672,9 @@ extern "C" aclError {func_name}(aclrtStream stream, {sig_c}) {{
             variant_branches.append(f"    return {func_name}(stream, {call_args});")
 
     conditional_branches = [b for b in variant_branches if b.lstrip().startswith("if ")]
-    fallback_branches = [b for b in variant_branches if not b.lstrip().startswith("if ")]
+    fallback_branches = [
+        b for b in variant_branches if not b.lstrip().startswith("if ")
+    ]
     dispatch_body = "\n".join(conditional_branches + fallback_branches)
     decls_text = "\n".join(variant_decls)
 
@@ -1669,14 +1682,14 @@ extern "C" aclError {func_name}(aclrtStream stream, {sig_c}) {{
     linked_c = linked_path.with_suffix(".cpp")
     linked_h.write_text(
         f"#include <acl/acl.h>\n#include <stdint.h>\n"
-        f"#ifdef __cplusplus\nextern \"C\" {{\n#endif\n"
+        f'#ifdef __cplusplus\nextern "C" {{\n#endif\n'
         f"aclError {kernel_name}_default(aclrtStream stream, {full_sig_c});\n"
         f"#ifdef __cplusplus\n}}\n#endif\n",
         encoding="utf-8",
     )
     linked_c.write_text(
         f"#include <acl/acl.h>\n#include <stdint.h>\n"
-        f"#ifdef __cplusplus\nextern \"C\" {{\n#endif\n"
+        f'#ifdef __cplusplus\nextern "C" {{\n#endif\n'
         f"{decls_text}\n"
         f"aclError {kernel_name}_default(aclrtStream stream, {full_sig_c}) {{\n"
         f"{dispatch_body}\n"
@@ -1707,7 +1720,7 @@ def _triton_context_guard_source_ascend(kernel_names: tuple[str, ...]) -> str:
     )
 
 
-def _compile_metax_aot_sources(
+def _compile_driver_aot_sources(
     source: Path,
     kernel_name: str,
     signatures: tuple[str, ...],
@@ -1720,16 +1733,26 @@ def _compile_metax_aot_sources(
     import binascii
     import hashlib
     import importlib.util
+
     import triton
-    from triton.backends.metax.driver import ty_to_cpp
+
+    target = _resolve_gpu_triton_target()
+    if target.backend == "musa":
+        from triton.backends.mtgpu.driver import ty_to_cpp
+
+        drv = MUSA
+    else:
+        from triton.backends.metax.driver import ty_to_cpp
+
+        drv = MACA
     try:
         from triton.compiler.code_generator import kernel_suffix
     except ImportError:
         kernel_suffix = None
-    from triton.runtime.driver import driver
     has_attrs_descriptor = hasattr(triton.compiler, "AttrsDescriptor")
 
-    warp_size = int(getattr(driver.active.get_current_target(), "warp_size", 64))
+    warp_size = int(target.warp_size)
+    num_warps = _launch_warps(target, num_warps)
     spec = importlib.util.spec_from_file_location(source.stem, source)
     mod = importlib.util.module_from_spec(spec)
     assert spec is not None and spec.loader is not None
@@ -1765,7 +1788,9 @@ def _compile_metax_aot_sources(
         ).hexdigest()[:8]
 
         hints = {
-            i: _parse_const(s.split(":")[1]) for i, s in enumerate(sig_tokens) if ":" in s
+            i: _parse_const(s.split(":")[1])
+            for i, s in enumerate(sig_tokens)
+            if ":" in s
         }
         hints = {k: v for k, v in hints.items() if v is not None}
         constants = {i: _parse_const(s) for i, s in enumerate(sig_tokens)}
@@ -1776,7 +1801,22 @@ def _compile_metax_aot_sources(
 
         divisible_by_16 = [i for i, h in hints.items() if h == 16]
         equal_to_1 = [i for i, h in hints.items() if h == 1]
-        if has_attrs_descriptor:
+        if drv is MUSA:
+            # The MUSA Triton 3.2 fork expects named arguments and constants.
+            from triton.backends.compiler import AttrsDescriptor
+
+            attrs = AttrsDescriptor.from_hints(hints)
+            names = kernel.arg_names
+            named_const = {names[i]: v for i, v in constants.items()}
+            named_const.update({names[i]: v for i, v in attrs.get_constants().items()})
+            src = triton.compiler.ASTSource(
+                fn=kernel,
+                constants=named_const,
+                signature={names[i]: v for i, v in signature.items()},
+                attrs=attrs,
+            )
+            suffix = f"v{sig_index}"
+        elif has_attrs_descriptor:
             attrs = triton.compiler.AttrsDescriptor(
                 divisible_by_16=divisible_by_16, equal_to_1=equal_to_1
             )
@@ -1807,7 +1847,9 @@ def _compile_metax_aot_sources(
             )
             suffix = f"v{sig_index}"
         ccinfo = triton.compile(
-            src, options={"num_warps": num_warps, "num_stages": num_stages}
+            src,
+            target=target,
+            options={"num_warps": num_warps, "num_stages": num_stages},
         )
 
         arg_names = []
@@ -1819,12 +1861,14 @@ def _compile_metax_aot_sources(
 
         func_name = "_".join([kernel_name, sig_hash, suffix])
         triton_kernel_name = getattr(ccinfo.metadata, "name", kernel_name)
-        needs_scratch_args = (not has_attrs_descriptor) or hasattr(
+        needs_scratch_args = (drv is MACA and not has_attrs_descriptor) or hasattr(
             ccinfo.metadata, "global_scratch_size"
         )
-        bin_bytes = ccinfo.asm["mcfatbin"]
+        bin_bytes = ccinfo.asm[drv.binary]
         hex_str = binascii.hexlify(bin_bytes).decode("ascii")
-        bin_data = ", ".join(f"0x{hex_str[i:i+2]}" for i in range(0, len(hex_str), 2))
+        bin_data = ", ".join(
+            f"0x{hex_str[i : i + 2]}" for i in range(0, len(hex_str), 2)
+        )
 
         sig_c = ", ".join(
             f"{ty_to_cpp(ty)} {name}" for name, ty in zip(arg_names, arg_types)
@@ -1837,8 +1881,8 @@ def _compile_metax_aot_sources(
         arg_ptr_items = [f"&{name}" for name in arg_names]
         if needs_scratch_args:
             scratch_decl = (
-                "    mcDeviceptr_t _nt_global_scratch = 0;\n"
-                "    mcDeviceptr_t _nt_profile_scratch = 0;\n"
+                f"    {drv.devptr} _nt_global_scratch = 0;\n"
+                f"    {drv.devptr} _nt_profile_scratch = 0;\n"
             )
             arg_ptr_items.extend(["&_nt_global_scratch", "&_nt_profile_scratch"])
         else:
@@ -1849,11 +1893,11 @@ def _compile_metax_aot_sources(
         shared = int(ccinfo.metadata.shared)
         block_x = int(num_warps) * warp_size
 
-        h_text = f"""#include <mcr/mc_runtime.h>
+        h_text = f"""#include {drv.header}
 #include <stdint.h>
 #include <inttypes.h>
 
-mcError_t {func_name}(mcStream_t stream, {sig_c});
+{drv.result} {func_name}({drv.stream} stream, {sig_c});
 void load_{func_name}(void);
 void unload_{func_name}(void);
 """
@@ -1862,44 +1906,44 @@ void unload_{func_name}(void);
 #include <inttypes.h>
 #include <string.h>
 #include <stdlib.h>
-#include <mcr/mc_runtime.h>
+#include {drv.header}
 
-static inline void {func_name}_check(mcError_t code, const char *file, int line) {{
-  if (code != mcSuccess) {{
-    const char *str = mcGetErrorString(code);
-    fprintf(stderr, "Triton Error [MACA] at %s:%d: %s\\n", file, line, str ? str : "unknown");
+static inline void {func_name}_check({drv.result} code, const char *file, int line) {{
+  if (code != {drv.success}) {{
+    {drv.error_string}
+    fprintf(stderr, "Triton Error [{drv.label}] at %s:%d: %s\\n", file, line, str ? str : "unknown");
   }}
 }}
 
 #ifdef __cplusplus
 extern "C" {{
 #endif
-mcModule_t {func_name}_mod = NULL;
-mcFunction_t {func_name}_func = NULL;
-static const unsigned char {func_name}_mcfatbin[{len(bin_bytes)}] = {{ {bin_data} }};
+{drv.module} {func_name}_mod = NULL;
+{drv.function} {func_name}_func = NULL;
+static const unsigned char {func_name}_{drv.binary}[{len(bin_bytes)}] = {{ {bin_data} }};
 
 void unload_{func_name}(void) {{
     if ({func_name}_mod != NULL) {{
-        {func_name}_check(mcModuleUnload({func_name}_mod), __FILE__, __LINE__);
+        {func_name}_check({drv.prefix}ModuleUnload({func_name}_mod), __FILE__, __LINE__);
         {func_name}_mod = NULL;
         {func_name}_func = NULL;
     }}
 }}
 
 void load_{func_name}(void) {{
-    mcError_t err = mcModuleLoadData(&{func_name}_mod, (const void *){func_name}_mcfatbin);
-    if (err != mcSuccess) {{
+    {drv.result} err = {drv.prefix}ModuleLoadData(&{func_name}_mod, (const void *){func_name}_{drv.binary});
+    if (err != {drv.success}) {{
         {func_name}_check(err, __FILE__, __LINE__);
         return;
     }}
-    err = mcModuleGetFunction(&{func_name}_func, {func_name}_mod, "{triton_kernel_name}");
-    if (err != mcSuccess) {{
+    err = {drv.prefix}ModuleGetFunction(&{func_name}_func, {func_name}_mod, "{triton_kernel_name}");
+    if (err != {drv.success}) {{
         {func_name}_check(err, __FILE__, __LINE__);
         return;
     }}
 }}
 
-mcError_t {func_name}(mcStream_t stream, {sig_c}) {{
+{drv.result} {func_name}({drv.stream} stream, {sig_c}) {{
     if ({func_name}_func == NULL) {{
         load_{func_name}();
     }}
@@ -1908,9 +1952,9 @@ mcError_t {func_name}(mcStream_t stream, {sig_c}) {{
     unsigned int gZ = (unsigned int)({grid[2]});
 {scratch_decl}    void *args[{args_len}] = {{ {arg_ptrs if arg_ptrs else "NULL"} }};
     if (gX * gY * gZ > 0) {{
-        return mcModuleLaunchKernel({func_name}_func, gX, gY, gZ, {block_x}, 1, 1, {shared}, stream, args, NULL);
+        return {drv.launch}({func_name}_func, gX, gY, gZ, {block_x}, 1, 1, {shared}, stream, args, NULL);
     }}
-    return mcSuccess;
+    return {drv.success};
 }}
 #ifdef __cplusplus
 }}
@@ -1923,7 +1967,7 @@ mcError_t {func_name}(mcStream_t stream, {sig_c}) {{
         h_files.append(h_file)
         c_files.append(c_file)
         func_names.append(func_name)
-        variant_decls.append(f"mcError_t {func_name}(mcStream_t stream, {sig_c});")
+        variant_decls.append(f"{drv.result} {func_name}({drv.stream} stream, {sig_c});")
 
         conditions = [f"({kernel.arg_names[i]} == 1)" for i in equal_to_1]
         conditions.extend(
@@ -1942,22 +1986,24 @@ mcError_t {func_name}(mcStream_t stream, {sig_c}) {{
 
     # Prefer specialized (conditional) variants before the generic fallback.
     conditional_branches = [b for b in variant_branches if b.lstrip().startswith("if ")]
-    fallback_branches = [b for b in variant_branches if not b.lstrip().startswith("if ")]
+    fallback_branches = [
+        b for b in variant_branches if not b.lstrip().startswith("if ")
+    ]
     dispatch_body = "\n".join(conditional_branches + fallback_branches)
     decls_text = "\n".join(variant_decls)
 
     linked_h = linked_path.with_suffix(".h")
     linked_c = linked_path.with_suffix(".c")
     linked_h.write_text(
-        f"#include <mcr/mc_runtime.h>\n#include <stdint.h>\n"
-        f"mcError_t {kernel_name}_default(mcStream_t stream, {full_sig_c});\n",
+        f"#include {drv.header}\n#include <stdint.h>\n"
+        f"{drv.result} {kernel_name}_default({drv.stream} stream, {full_sig_c});\n",
         encoding="utf-8",
     )
     linked_c.write_text(
-        f"#include <mcr/mc_runtime.h>\n#include <stdint.h>\n"
-        f"#ifdef __cplusplus\nextern \"C\" {{\n#endif\n"
+        f"#include {drv.header}\n#include <stdint.h>\n"
+        f'#ifdef __cplusplus\nextern "C" {{\n#endif\n'
         f"{decls_text}\n"
-        f"mcError_t {kernel_name}_default(mcStream_t stream, {full_sig_c}) {{\n"
+        f"{drv.result} {kernel_name}_default({drv.stream} stream, {full_sig_c}) {{\n"
         f"{dispatch_body}\n"
         f"}}\n"
         f"#ifdef __cplusplus\n}}\n#endif\n",
@@ -1966,11 +2012,11 @@ mcError_t {func_name}(mcStream_t stream, {sig_c}) {{
     return tuple(h_files), tuple(c_files), tuple(func_names)
 
 
-def _triton_context_guard_source_metax(kernel_names: tuple[str, ...]) -> str:
+def _driver_context_guard_source(kernel_names: tuple[str, ...], drv) -> str:
     declarations = "\n".join(
         (
-            f'extern "C" mcModule_t {name}_mod;\n'
-            f'extern "C" mcFunction_t {name}_func;\n'
+            f'extern "C" {drv.module} {name}_mod;\n'
+            f'extern "C" {drv.function} {name}_func;\n'
             f'extern "C" void load_{name}(void);'
         )
         for name in kernel_names
@@ -1982,7 +2028,7 @@ def _triton_context_guard_source_metax(kernel_names: tuple[str, ...]) -> str:
             f"        load_{name}();\n"
             f"        if ({name}_mod == nullptr || {name}_func == nullptr) {{\n"
             "            launch_mutex.unlock();\n"
-            "            return mcErrorInvalidResourceHandle;\n"
+            f"            return {drv.invalid_handle};\n"
             "        }"
         )
         for name in kernel_names
@@ -2002,7 +2048,7 @@ def _triton_context_guard_source_metax(kernel_names: tuple[str, ...]) -> str:
         for index, name in enumerate(kernel_names)
     )
     return f"""#include <array>
-#include <mcr/mc_runtime.h>
+#include {drv.header}
 #include <mutex>
 #include <unordered_map>
 
@@ -2010,35 +2056,35 @@ def _triton_context_guard_source_metax(kernel_names: tuple[str, ...]) -> str:
 
 namespace {{
 struct State {{
-    std::array<mcModule_t, {len(kernel_names)}> modules{{}};
-    std::array<mcFunction_t, {len(kernel_names)}> functions{{}};
+    std::array<{drv.module}, {len(kernel_names)}> modules{{}};
+    std::array<{drv.function}, {len(kernel_names)}> functions{{}};
 }};
 
 std::mutex launch_mutex;
-std::unordered_map<MCcontext, State> context_states;
+std::unordered_map<{drv.context}, State> context_states;
 }}
 
-extern "C" mcError_t ninetoothed_triton_enter(void) {{
+extern "C" {drv.result} ninetoothed_triton_enter(void) {{
     launch_mutex.lock();
 
-    MCcontext context = nullptr;
-    mcError_t result = mcCtxGetCurrent(&context);
+    {drv.context} context = nullptr;
+    {drv.result} result = {drv.prefix}CtxGetCurrent(&context);
 
-    if (result != mcSuccess) {{
+    if (result != {drv.success}) {{
         launch_mutex.unlock();
         return result;
     }}
 
     if (context == nullptr) {{
         int dev = 0;
-        mcGetDevice(&dev);
-        result = mcDevicePrimaryCtxRetain(&context, dev);
-        if (result != mcSuccess) {{
+        {drv.get_device};
+        result = {drv.prefix}DevicePrimaryCtxRetain(&context, dev);
+        if (result != {drv.success}) {{
             launch_mutex.unlock();
             return result;
         }}
-        result = mcCtxSetCurrent(context);
-        if (result != mcSuccess) {{
+        result = {drv.prefix}CtxSetCurrent(context);
+        if (result != {drv.success}) {{
             launch_mutex.unlock();
             return result;
         }}
@@ -2058,10 +2104,10 @@ extern "C" mcError_t ninetoothed_triton_enter(void) {{
         }}
     }} catch (...) {{
         launch_mutex.unlock();
-        return mcErrorMemoryAllocation;
+        return {drv.out_of_memory};
     }}
 
-    return mcSuccess;
+    return {drv.success};
 }}
 
 extern "C" void ninetoothed_triton_leave(void) {{
@@ -2088,12 +2134,14 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
     TRITON_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     environment["TRITON_CACHE_DIR"] = str(TRITON_CACHE_DIR)
 
-    if _is_metax_triton_backend():
+    backend = _gpu_aot_backend()
+    if backend in ("metax", "musa"):
+        drv = MUSA if backend == "musa" else MACA
         with tempfile.TemporaryDirectory(dir=library.parent) as temporary_dir:
             temporary = Path(temporary_dir)
             compiled = temporary / "compiled"
             linked = temporary / "linked"
-            headers, sources, kernel_names = _compile_metax_aot_sources(
+            headers, sources, kernel_names = _compile_driver_aot_sources(
                 source,
                 kernel_name,
                 signatures,
@@ -2105,10 +2153,20 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
             )
             context_guard = temporary / "ninetoothed_triton_context_guard.cpp"
             context_guard.write_text(
-                _triton_context_guard_source_metax(kernel_names),
+                _driver_context_guard_source(kernel_names, drv),
                 encoding="utf-8",
             )
-            maca_path = os.environ.get("MACA_PATH", "/opt/maca")
+            if drv is MUSA:
+                sdk = (
+                    os.environ.get("MUSA_ROOT")
+                    or os.environ.get("MUSA_HOME")
+                    or os.environ.get("MUSA_PATH")
+                    or "/usr/local/musa"
+                )
+                runtime = "-lmusa"
+            else:
+                sdk = os.environ.get("MACA_PATH", "/opt/maca")
+                runtime = "-lmcruntime"
             output = temporary / library.name
             subprocess.run(
                 [
@@ -2118,13 +2176,13 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
                     "-fPIC",
                     "-pthread",
                     "-O3",
-                    f"-I{maca_path}/include",
+                    f"-I{sdk}/include",
                     *(str(path) for path in sources),
                     str(linked.with_suffix(".c")),
                     str(context_guard),
-                    f"-L{maca_path}/lib",
-                    f"-Wl,-rpath,{maca_path}/lib",
-                    "-lmcruntime",
+                    f"-L{sdk}/lib",
+                    f"-Wl,-rpath,{sdk}/lib",
+                    runtime,
                     "-o",
                     str(output),
                 ],
@@ -2156,7 +2214,9 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
             )
             ascend_home = os.environ.get(
                 "ASCEND_HOME_PATH",
-                os.environ.get("ASCEND_TOOLKIT_HOME", "/usr/local/Ascend/ascend-toolkit/latest"),
+                os.environ.get(
+                    "ASCEND_TOOLKIT_HOME", "/usr/local/Ascend/ascend-toolkit/latest"
+                ),
             )
             output = temporary / library.name
             subprocess.run(
@@ -2276,7 +2336,9 @@ def _write_cpp_sources(compilation, sources, linked, context_guard, library):
             for path in (*sources, linked.with_suffix(".cpp"))
         }
     else:
-        header_inc = "<mcr/mc_runtime.h>" if _is_metax_triton_backend() else "<cuda.h>"
+        header_inc = {"metax": MACA.header, "musa": MUSA.header}.get(
+            _gpu_aot_backend(), "<cuda.h>"
+        )
         files = {
             f"{name}.triton.{path.stem}.cpp": (
                 f'#include <cstdlib>\n#include {header_inc}\nextern "C" {{\n'

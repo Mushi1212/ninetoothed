@@ -7,6 +7,8 @@ from pathlib import Path
 from ninetoothed.backends.emitters.expressions import normalize_dtype
 from ninetoothed.compiler.cache import atomic_write_text
 
+from .gpu_driver import MACA, MUSA, triton_backend
+
 _DTYPES = (
     "int8",
     "int16",
@@ -95,32 +97,12 @@ def _scalar_type(dtype):
     raise TypeError(f"C++ export does not support scalar dtype {dtype!r}.")
 
 
-
-def _triton_driver_backend():
-    """Return 'maca' on MetaX Triton, 'npu' on Ascend Triton, else 'cuda'."""
-    try:
-        from triton.runtime.driver import driver
-
-        target = driver.active.get_current_target()
-        backend = getattr(target, "backend", None)
-        if backend in ("maca", "npu"):
-            return backend
-    except Exception:
-        pass
-    return "cuda"
-
-
 def _driver_tokens():
-    backend = _triton_driver_backend()
-    if backend == "maca":
-        return {
-            "header": "<mcr/mc_runtime.h>",
-            "stream": "mcStream_t",
-            "devptr": "mcDeviceptr_t",
-            "result": "mcError_t",
-            "success": "mcSuccess",
-            "invalid": "mcErrorInvalidValue",
-        }
+    backend = triton_backend()
+    if backend == "musa":
+        return vars(MUSA)
+    if backend in ("maca", "metax"):
+        return vars(MACA)
     if backend == "npu":
         return {
             "header": "<acl/acl.h>",
@@ -254,9 +236,7 @@ def wrapper_source(compilation, enter_name, leave_name):
         body.append(f"    if ({' || '.join(empty)}) return {drv['success']};")
 
     if pointer_checks:
-        body.append(
-            f"    if ({' || '.join(pointer_checks)}) return {drv['invalid']};"
-        )
+        body.append(f"    if ({' || '.join(pointer_checks)}) return {drv['invalid']};")
 
     body.extend(
         (
