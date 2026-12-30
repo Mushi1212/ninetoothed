@@ -99,10 +99,13 @@ def _scalar_type(dtype):
 
 def _driver_tokens():
     backend = triton_backend()
+
     if backend == "musa":
         return vars(MUSA)
+
     if backend in ("maca", "metax"):
         return vars(MACA)
+
     if backend == "npu":
         return {
             "header": "<acl/acl.h>",

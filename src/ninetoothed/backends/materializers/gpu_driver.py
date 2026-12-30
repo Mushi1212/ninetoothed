@@ -7,8 +7,10 @@ from dataclasses import dataclass
 def triton_backend():
     """Honor an explicit cross-compilation target even without an active device."""
     spec = os.environ.get("NINETOOTHED_TRITON_TARGET", "").strip()
+
     if spec:
         return spec.partition(":")[0]
+
     try:
         from triton.runtime.driver import driver
 

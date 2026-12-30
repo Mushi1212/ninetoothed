@@ -60,6 +60,7 @@ class TestDriverSelection(unittest.TestCase):
                     block_x=128,
                     needs_scratch=False,
                 )
+
                 with patch.object(
                     triton, "compile_gpu_triton_variant", return_value=variant
                 ):
@@ -74,6 +75,7 @@ class TestDriverSelection(unittest.TestCase):
                         ],
                         launch_fn_code="",
                     )
+
                 source = path.read_text()
                 self.assertIn(header, source)
                 self.assertIn(launch, source)

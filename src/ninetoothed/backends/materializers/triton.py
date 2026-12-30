@@ -967,6 +967,7 @@ def _load_aot_exports(library_path, kernel_name):
 
 def _gpu_aot_backend():
     backend = triton_backend()
+
     if backend in ("metax", "maca"):
         return "metax"
     return backend if backend in ("musa", "cuda") else None
@@ -985,25 +986,32 @@ def _launch_warps(target, requested):
 
 def _resolve_gpu_triton_target():
     env_spec = os.environ.get("NINETOOTHED_TRITON_TARGET", "").strip()
+
     if env_spec:
         from triton.backends.compiler import GPUTarget
 
         parts = env_spec.split(":")
         backend = parts[0]
+
         if backend == "musa" and (
             len(parts) != 3
             or not parts[1]
             or not parts[2].isdigit()
             or int(parts[2]) not in (32, 128)
         ):
-            raise ValueError("MUSA targets require musa:<arch>:<warp_size> (32 or 128)")
+            raise ValueError(
+                "MUSA targets require musa:<arch>:<warp_size> (32 or 128)."
+            )
+
         arch = int(parts[1]) if parts[1].isdigit() else parts[1]
         warp_size = (
             int(parts[2])
             if len(parts) > 2
             else (64 if backend in ("maca", "metax") else 32)
         )
+
         return GPUTarget(backend, arch, warp_size)
+
     from triton.runtime.driver import driver
 
     return driver.active.get_current_target()
@@ -1013,6 +1021,7 @@ def _ascend_ty_to_cpp(ty: str) -> tuple[str, int]:
     """Map Triton type string to (C++ type, alignment in packed Args struct)."""
     if ty.startswith("*"):
         return "void*", 8
+
     mapping = {
         "i1": ("int8_t", 1),
         "i8": ("int8_t", 1),
@@ -1026,8 +1035,9 @@ def _ascend_ty_to_cpp(ty: str) -> tuple[str, int]:
         "fp32": ("float", 4),
         "fp64": ("double", 8),
     }
+
     if ty not in mapping:
-        raise ValueError(f"Unsupported Ascend Triton AOT scalar type: {ty!r}")
+        raise ValueError(f"Unsupported Ascend Triton AOT scalar type: {ty!r}.")
     return mapping[ty]
 
 
@@ -1054,6 +1064,7 @@ rtError_t rtKernelLaunch(const void* stubFunc, uint32_t blockDim, void* args,
 
 def _format_ascend_c_bytes(data: bytes) -> str:
     hex_bytes = [f"0x{b:02x}" for b in data]
+
     return "\n".join(
         "    " + ", ".join(hex_bytes[i : i + 16]) + ","
         for i in range(0, len(hex_bytes), 16)
@@ -1067,6 +1078,7 @@ def compile_ascend_triton_variant(fn, *, signature: dict, constants: dict) -> di
     import triton
 
     ast_params = inspect.signature(triton.compiler.ASTSource.__init__).parameters
+
     if "constexprs" in ast_params:
         sig_clean = {k: v for k, v in signature.items() if v != "constexpr"}
         src = triton.compiler.ASTSource(
@@ -1074,12 +1086,14 @@ def compile_ascend_triton_variant(fn, *, signature: dict, constants: dict) -> di
         )
     else:
         src = triton.compiler.ASTSource(fn=fn, signature=signature, constants=constants)
+
     cc = triton.compile(src)
     md = (
         cc.metadata._asdict()
         if hasattr(cc.metadata, "_asdict")
         else dict(vars(cc.metadata))
     )
+
     return {
         "npubin": cc.asm["npubin"],
         "kernel_name": md["kernel_name"],
@@ -1115,6 +1129,7 @@ def build_ascend_aot_module(
 
     if not _is_ascend_triton_backend():
         cpp_path.write_text(stub_cpp_code, encoding="utf-8")
+
         return header_path, cpp_path
 
     bin_decls = []
@@ -1178,6 +1193,7 @@ def build_ascend_aot_module(
         f"{launch_fn_code.format(dispatch_cases=chr(10).join(dispatch_cases))}\n"
     )
     cpp_path.write_text(cpp_src, encoding="utf-8")
+
     return header_path, cpp_path
 
 
@@ -1195,8 +1211,9 @@ def compile_gpu_triton_variant(
     import triton
 
     backend = _gpu_aot_backend()
+
     if backend is None:
-        raise RuntimeError("No active MetaX, MUSA or CUDA Triton backend found")
+        raise RuntimeError("No active MetaX, MUSA or CUDA Triton backend found.")
 
     div16_names = set(divisible_by_16)
     eq1_names = set(equal_to_1)
@@ -1207,9 +1224,11 @@ def compile_gpu_triton_variant(
 
     has_attrs_descriptor = hasattr(triton.compiler, "AttrsDescriptor")
     ast_params = _inspect.signature(triton.compiler.ASTSource.__init__).parameters
+
     if has_attrs_descriptor:
         idx_sig = {}
         idx_const = {}
+
         for i, name in enumerate(fn.arg_names):
             if name in constants:
                 idx_const[i] = constants[name]
@@ -1217,6 +1236,7 @@ def compile_gpu_triton_variant(
                 idx_const[i] = 1
             else:
                 idx_sig[i] = signature[name]
+
         attrs = triton.compiler.AttrsDescriptor(
             divisible_by_16=div16_indices, equal_to_1=eq1_indices
         )
@@ -1226,6 +1246,7 @@ def compile_gpu_triton_variant(
     elif "constexprs" in ast_params:
         named_sig = {}
         idx_const = {}
+
         for i, name in enumerate(fn.arg_names):
             if name in constants:
                 named_sig[name] = "constexpr"
@@ -1235,6 +1256,7 @@ def compile_gpu_triton_variant(
                 idx_const[(i,)] = 1
             else:
                 named_sig[name] = signature[name]
+
         attrs_36 = {(i,): [["tt.divisibility", 16]] for i in div16_indices}
         src = triton.compiler.ASTSource(
             fn=fn, signature=named_sig, constexprs=idx_const, attrs=attrs_36
@@ -1242,6 +1264,7 @@ def compile_gpu_triton_variant(
     else:
         named_sig = {}
         named_const = {}
+
         for i, name in enumerate(fn.arg_names):
             if name in constants:
                 named_sig[name] = "constexpr"
@@ -1251,6 +1274,7 @@ def compile_gpu_triton_variant(
                 named_const[name] = 1
             else:
                 named_sig[name] = signature[name]
+
         from triton.backends.compiler import AttrsDescriptor as _BackendAttrs
 
         attrs_32 = _BackendAttrs.from_dict(
@@ -1275,6 +1299,7 @@ def compile_gpu_triton_variant(
     )
     asm_key = {"metax": MACA.binary, "musa": MUSA.binary, "cuda": "cubin"}[backend]
     warp_size = int(getattr(target, "warp_size", 64 if backend == "metax" else 32))
+
     return {
         "backend": backend,
         "binary": cc.asm[asm_key],
@@ -1314,8 +1339,10 @@ def build_gpu_aot_module(
     header_path.write_text(header_code, encoding="utf-8")
 
     backend = _gpu_aot_backend()
+
     if backend is None:
         cpp_path.write_text(stub_cpp_code, encoding="utf-8")
+
         return header_path, cpp_path
 
     bin_decls = []
@@ -1329,7 +1356,7 @@ def build_gpu_aot_module(
     for idx, var in enumerate(variants):
         v_fn = var.get("kernel_fn", kernel_fn)
         assert v_fn is not None, (
-            "Each variant must specify kernel_fn or pass module kernel_fn"
+            "Each variant must specify `kernel_fn` or pass module `kernel_fn`."
         )
         compiled = compile_gpu_triton_variant(
             v_fn,
@@ -1355,6 +1382,7 @@ def build_gpu_aot_module(
 
     n_var = len(variants)
     nulls = ", ".join(["nullptr"] * n_var)
+
     if backend in ("metax", "musa"):
         drv = MUSA if backend == "musa" else MACA
         runtime_inc = f"#include {drv.header}"
@@ -1466,6 +1494,7 @@ static int LaunchVariant(int idx, void* stream,
         f"{launch_fn_code.format(dispatch_cases=chr(10).join(dispatch_cases))}\n"
     )
     cpp_path.write_text(cpp_src, encoding="utf-8")
+
     return header_path, cpp_path
 
 
@@ -1496,6 +1525,7 @@ def _compile_ascend_aot_sources(
             return int(s)
         except ValueError:
             pass
+
         try:
             return float(s)
         except ValueError:
@@ -1530,8 +1560,10 @@ def _compile_ascend_aot_sources(
         const_dict = {}
         arg_names = []
         arg_types = []
+
         for i, tok in enumerate(sig_tokens):
             name = kernel.arg_names[i]
+
             if i in constants_idx:
                 sig_dict[name] = "constexpr"
                 const_dict[name] = constants_idx[i]
@@ -1561,12 +1593,14 @@ def _compile_ascend_aot_sources(
             f"{_ascend_ty_to_cpp(ty)[0]} {name}"
             for name, ty in zip(arg_names, arg_types)
         )
+
         if sig_index == 0:
             full_sig_c = ", ".join(
                 f"{_ascend_ty_to_cpp(sig_tokens[i].split(':')[0])[0]} {kernel.arg_names[i]}"
                 for i in range(len(sig_tokens))
                 if i not in constants_idx
             )
+
         call_args = ", ".join(arg_names)
 
         args_fields = "\n".join(
@@ -1662,6 +1696,7 @@ extern "C" aclError {func_name}(aclrtStream stream, {sig_c}) {{
             f"(((uintptr_t)({kernel.arg_names[i]}) & 15u) == 0u)"
             for i in divisible_by_16
         )
+
         if conditions:
             variant_branches.append(
                 f"    if ({' && '.join(conditions)}) {{\n"
@@ -1697,6 +1732,7 @@ extern "C" aclError {func_name}(aclrtStream stream, {sig_c}) {{
         f"#ifdef __cplusplus\n}}\n#endif\n",
         encoding="utf-8",
     )
+
     return tuple(h_files), tuple(c_files), tuple(func_names)
 
 
@@ -1705,6 +1741,7 @@ def _triton_context_guard_source_ascend(kernel_names: tuple[str, ...]) -> str:
         f'extern "C" void load_{name}(void);' for name in kernel_names
     )
     loads = "\n".join(f"        load_{name}();" for name in kernel_names)
+
     return (
         "#include <acl/acl.h>\n"
         "#include <mutex>\n"
@@ -1737,6 +1774,7 @@ def _compile_driver_aot_sources(
     import triton
 
     target = _resolve_gpu_triton_target()
+
     if target.backend == "musa":
         from triton.backends.mtgpu.driver import ty_to_cpp
 
@@ -1745,10 +1783,12 @@ def _compile_driver_aot_sources(
         from triton.backends.metax.driver import ty_to_cpp
 
         drv = MACA
+
     try:
         from triton.compiler.code_generator import kernel_suffix
     except ImportError:
         kernel_suffix = None
+
     has_attrs_descriptor = hasattr(triton.compiler, "AttrsDescriptor")
 
     warp_size = int(target.warp_size)
@@ -1767,6 +1807,7 @@ def _compile_driver_aot_sources(
             return int(s)
         except ValueError:
             pass
+
         try:
             return float(s)
         except ValueError:
@@ -1801,6 +1842,7 @@ def _compile_driver_aot_sources(
 
         divisible_by_16 = [i for i, h in hints.items() if h == 16]
         equal_to_1 = [i for i, h in hints.items() if h == 1]
+
         if drv is MUSA:
             # The MUSA Triton 3.2 fork expects named arguments and constants.
             from triton.backends.compiler import AttrsDescriptor
@@ -1820,8 +1862,10 @@ def _compile_driver_aot_sources(
             attrs = triton.compiler.AttrsDescriptor(
                 divisible_by_16=divisible_by_16, equal_to_1=equal_to_1
             )
+
             for i in equal_to_1:
                 constants[i] = 1
+
             src = triton.compiler.ASTSource(
                 fn=kernel, constants=constants, signature=signature, attrs=attrs
             )
@@ -1832,20 +1876,26 @@ def _compile_driver_aot_sources(
             )
         else:
             named_sig = {}
+
             for i in range(len(sig_tokens)):
                 arg_name = kernel.arg_names[i]
+
                 if i in constants or i in equal_to_1:
                     named_sig[arg_name] = "constexpr"
                 else:
                     named_sig[arg_name] = signature[i]
+
             named_const = {(i,): v for i, v in constants.items()}
+
             for i in equal_to_1:
                 named_const[(i,)] = 1
+
             attrs_36 = {(i,): [["tt.divisibility", 16]] for i in divisible_by_16}
             src = triton.compiler.ASTSource(
                 fn=kernel, signature=named_sig, constexprs=named_const, attrs=attrs_36
             )
             suffix = f"v{sig_index}"
+
         ccinfo = triton.compile(
             src,
             target=target,
@@ -1854,6 +1904,7 @@ def _compile_driver_aot_sources(
 
         arg_names = []
         arg_types = []
+
         for i in signature.keys():
             if i not in equal_to_1:
                 arg_names.append(kernel.arg_names[i])
@@ -1873,12 +1924,15 @@ def _compile_driver_aot_sources(
         sig_c = ", ".join(
             f"{ty_to_cpp(ty)} {name}" for name, ty in zip(arg_names, arg_types)
         )
+
         if sig_index == 0:
             full_sig_c = ", ".join(
                 f"{ty_to_cpp(signature[i])} {kernel.arg_names[i]}"
                 for i in signature.keys()
             )
+
         arg_ptr_items = [f"&{name}" for name in arg_names]
+
         if needs_scratch_args:
             scratch_decl = (
                 f"    {drv.devptr} _nt_global_scratch = 0;\n"
@@ -1887,6 +1941,7 @@ def _compile_driver_aot_sources(
             arg_ptr_items.extend(["&_nt_global_scratch", "&_nt_profile_scratch"])
         else:
             scratch_decl = ""
+
         arg_ptrs = ", ".join(arg_ptr_items)
         args_len = max(1, len(arg_ptr_items))
         call_args = ", ".join(arg_names)
@@ -1974,6 +2029,7 @@ void load_{func_name}(void) {{
             f"(((uintptr_t)({kernel.arg_names[i]}) & 15u) == 0u)"
             for i in divisible_by_16
         )
+
         if conditions:
             cond_expr = " && ".join(conditions)
             variant_branches.append(
@@ -2009,6 +2065,7 @@ void load_{func_name}(void) {{
         f"#ifdef __cplusplus\n}}\n#endif\n",
         encoding="utf-8",
     )
+
     return tuple(h_files), tuple(c_files), tuple(func_names)
 
 
@@ -2047,6 +2104,7 @@ def _driver_context_guard_source(kernel_names: tuple[str, ...], drv) -> str:
         )
         for index, name in enumerate(kernel_names)
     )
+
     return f"""#include <array>
 #include {drv.header}
 #include <mutex>
@@ -2135,8 +2193,10 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
     environment["TRITON_CACHE_DIR"] = str(TRITON_CACHE_DIR)
 
     backend = _gpu_aot_backend()
+
     if backend in ("metax", "musa"):
         drv = MUSA if backend == "musa" else MACA
+
         with tempfile.TemporaryDirectory(dir=library.parent) as temporary_dir:
             temporary = Path(temporary_dir)
             compiled = temporary / "compiled"
@@ -2156,6 +2216,7 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
                 _driver_context_guard_source(kernel_names, drv),
                 encoding="utf-8",
             )
+
             if drv is MUSA:
                 sdk = (
                     os.environ.get("MUSA_ROOT")
@@ -2167,6 +2228,7 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
             else:
                 sdk = os.environ.get("MACA_PATH", "/opt/maca")
                 runtime = "-lmcruntime"
+
             output = temporary / library.name
             subprocess.run(
                 [
@@ -2248,6 +2310,7 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
         temporary = Path(temporary_dir)
         compiled = temporary / "compiled"
         linked = temporary / "linked"
+
         for sig in signatures:
             subprocess.run(
                 [
@@ -2273,6 +2336,7 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
                 check=True,
                 env=environment,
             )
+
         headers = tuple(temporary.glob("compiled.*.h"))
         sources = tuple(temporary.glob("compiled.*.c"))
 
@@ -2330,6 +2394,7 @@ def _write_cpp_sources(compilation, sources, linked, context_guard, library):
     name = compilation.artifact.kernel_name
     enter = f"{name}_triton_enter"
     leave = f"{name}_triton_leave"
+
     if _is_ascend_triton_backend():
         files = {
             f"{name}.triton.{path.stem}.cpp": path.read_text(encoding="utf-8")
@@ -2347,6 +2412,7 @@ def _write_cpp_sources(compilation, sources, linked, context_guard, library):
             )
             for path in (*sources, linked.with_suffix(".c"))
         }
+
     guard = context_guard.read_text(encoding="utf-8")
     guard = guard.replace("ninetoothed_triton_enter", enter)
     guard = guard.replace("ninetoothed_triton_leave", leave)
@@ -2575,6 +2641,7 @@ def _compile_contiguous_signature(compilation) -> str | None:
         and binding.dim == specs[binding.source].ndim - 1
         for binding in compilation.launch_abi.kernel_args
     )
+
     if not has_inner_stride:
         return None
     return _compile_signature(compilation, contiguous_hints=True)
