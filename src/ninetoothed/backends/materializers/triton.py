@@ -1197,6 +1197,21 @@ def build_ascend_aot_module(
     return header_path, cpp_path
 
 
+def _gpu_compile_options(target, num_warps, num_stages, enable_musa_mma):
+    options = {"num_warps": int(num_warps), "num_stages": int(num_stages)}
+
+    # Keep the MUSA matrix instruction switch local to the requesting kernel.
+    if (
+        enable_musa_mma
+        and target.backend == "musa"
+        and target.arch == 22
+        and target.warp_size == 128
+    ):
+        options["en_wmma"] = True
+
+    return options
+
+
 def compile_gpu_triton_variant(
     fn,
     *,
@@ -1206,6 +1221,7 @@ def compile_gpu_triton_variant(
     equal_to_1: tuple[str, ...] | list[str] = (),
     num_warps: int = 4,
     num_stages: int = 2,
+    enable_musa_mma: bool = False,
 ) -> dict:
     """Compile one Triton kernel variant to MetaX, MUSA or CUDA."""
     import triton
@@ -1295,7 +1311,7 @@ def compile_gpu_triton_variant(
     cc = triton.compile(
         src,
         target=target,
-        options={"num_warps": int(num_warps), "num_stages": int(num_stages)},
+        options=_gpu_compile_options(target, num_warps, num_stages, enable_musa_mma),
     )
     asm_key = {"metax": MACA.binary, "musa": MUSA.binary, "cuda": "cubin"}[backend]
     warp_size = int(getattr(target, "warp_size", 64 if backend == "metax" else 32))
@@ -1366,6 +1382,7 @@ def build_gpu_aot_module(
             equal_to_1=var.get("equal_to_1", ()),
             num_warps=var.get("num_warps", 4),
             num_stages=var.get("num_stages", 2),
+            enable_musa_mma=var.get("enable_musa_mma", False),
         )
         bin_bytes = compiled["binary"]
         bin_decls.append(

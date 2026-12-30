@@ -37,6 +37,26 @@ class TestDriverSelection(unittest.TestCase):
                 self.assertEqual(triton._launch_warps(target, 8), expected)
                 self.assertEqual(triton._launch_warps(target, 2), 2)
 
+    def test_mma_is_opt_in_for_wave128(self):
+        for spec in ("musa:22:128", "musa:31:32", "cuda:80:32", "maca:80:64"):
+            with (
+                self.subTest(target=spec),
+                patch.dict(os.environ, NINETOOTHED_TRITON_TARGET=spec),
+            ):
+                target = triton._resolve_gpu_triton_target()
+                defaults = {"num_warps": 2, "num_stages": 1}
+                self.assertEqual(
+                    triton._gpu_compile_options(target, 2, 1, False), defaults
+                )
+                expected = defaults.copy()
+
+                if spec == "musa:22:128":
+                    expected["en_wmma"] = True
+
+                self.assertEqual(
+                    triton._gpu_compile_options(target, 2, 1, True), expected
+                )
+
     def test_target_requires_warp_size(self):
         with patch.dict(os.environ, NINETOOTHED_TRITON_TARGET="musa:22"):
             with self.assertRaisesRegex(ValueError, "warp_size"):
