@@ -2614,6 +2614,14 @@ extern "C" void ninetoothed_triton_leave(void) {{
 def _compile_signature(compilation, *, contiguous_hints: bool = False) -> str:
     specs = {spec.name: spec for spec in compilation.kernel.tensors}
     values = []
+    # The generated launcher checks every hint and falls back for unaligned views.
+    aligned_rows = (
+        contiguous_hints
+        and compilation.kernel.compiler_options.get("backend_options", {}).get(
+            "vectorize_rows"
+        )
+        and compilation.artifact.metadata.get("program_mode", {}).get("block")
+    )
 
     for binding in compilation.launch_abi.kernel_args:
         if binding.kind in {"tensor", "jagged_values", "jagged_offsets"}:
@@ -2634,6 +2642,13 @@ def _compile_signature(compilation, *, contiguous_hints: bool = False) -> str:
             and binding.dim == specs[binding.source].ndim - 1
         ):
             values.append("i64:1")
+        elif (
+            aligned_rows
+            and binding.source in specs
+            and specs[binding.source].ndim == 2
+            and (binding.kind, binding.dim) in (("shape", 1), ("stride", 0))
+        ):
+            values.append("i64:16")
         else:
             values.append("i64")
 

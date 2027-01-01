@@ -432,11 +432,27 @@ def _render_source(
     )
 
     has_dot = any(op.opcode in {"linalg.dot", "linalg.matmul"} for op in walked_ops)
+    # Give an explicitly tiled pointwise row its own program. Otherwise
+    # flattening the launch recomputes row and tile coordinates in every lane.
+    row_width = _static_integer(value_axes[1]) if len(value_axes) == 2 else None
+    row_tile = (
+        target.backend.value == "triton"
+        and kernel.compiler_options.get("backend_options", {}).get("vectorize_rows")
+        and not reduction_schedule
+        and not has_dot
+        and not atomic_outputs
+        and row_width is not None
+        and _static_integer(value_axes[0]) == 1
+        and row_width > 0
+        and row_width & (row_width - 1) == 0
+        and (target.max_vector_numel is None or row_width <= target.max_vector_numel)
+    )
     vector_block_program = bool(
         target.vector_value_semantics
         and split_outer_inner
         and (
-            (len(value_axes) == 2 and has_dot)
+            row_tile
+            or (len(value_axes) == 2 and has_dot)
             or (
                 program.metadata.get("schedule", {})
                 .get("block_reductions", {})

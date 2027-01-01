@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 class TritonBackend(Backend):
     name = Target.TRITON
+    supported_options = frozenset({"vectorize_rows"})
     capability = Capability(
         name=name,
         emits_source=True,
